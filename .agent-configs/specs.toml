@@ -1,0 +1,26 @@
+#:schema https://raw.githubusercontent.com/companionintelligence/CI-Agent-Sync/main/integrations/verification/specs.schema.json
+version = 1
+repo = "CI-OpenClaw"
+
+[[spec]]
+id = "hub-handout-retry"
+title = "Hub handout retry: bounded single-flight polling until the pending marker clears"
+kind = "state-machine"
+tool = "other"
+status = "checked"
+gate = "advisory"
+artefacts = [
+  "spec/gateway/index.md",
+  "hub-handout-retry.cjs",
+  "test/gatewaySpec.test.mjs",
+]
+covers = [
+  "hub-handout-retry.cjs",
+  "entrypoint.sh",
+  "gateway-entrypoint.sh",
+]
+docs = ["README.md"]
+requires = ["node"]
+check = ["node", "--test", "test/gatewaySpec.test.mjs"]
+target = "W10"
+notes = "Literate Quint model in spec/gateway/index.md plus executable Node tests over hub-handout-retry.cjs."
