@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "specs": {
+    "spec/gateway/index.md": {
+      "@document": "5b2df6af450ffaa60af82133222e575c8a8c35d4d68cd7468023ed09b9200f65",
+      "## Story: Single-flight Hub bootstrap retry": "a06dfd0cc3dd2ccf45bbe49d82d9cf0c9f39f72065ba8dee22ad77ac98b3a605",
+      "Story: Single-flight Hub bootstrap retry / Retry intervals remain bounded and handout application stops further polling": {
+        "prose": "381c8229a7105b4e425f73c94427822ce21e06b28a43796c502e75c3fa28bde0",
+        "quint": "2437334125eef1978342405965f1f678cf385b43d7fc9fbb62ea5bc56c022c0f"
+      }
+    },
+    "spec/index.md": {
+      "@document": "fa9b0a4cc8b874d065317a8314c9f3098e308eebef9bf17a2019c8b409ebed99"
+    }
+  },
+  "contracts": {},
+  "unproved": {}
+}
