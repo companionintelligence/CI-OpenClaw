@@ -17,7 +17,6 @@ artefacts = [
 covers = [
   "hub-handout-retry.cjs",
   "entrypoint.sh",
-  "gateway-entrypoint.sh",
 ]
 docs = ["README.md"]
 requires = ["node"]
