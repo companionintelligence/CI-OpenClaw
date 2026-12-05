@@ -1,3 +1,5 @@
+// spec/gateway/index.md, "Retry intervals remain bounded and handout application stops further polling"
+
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
