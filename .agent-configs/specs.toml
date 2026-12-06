@@ -23,3 +23,237 @@ requires = ["node"]
 check = ["node", "--test", "test/gatewaySpec.test.mjs"]
 target = "W10"
 notes = "Literate Quint model in spec/gateway/index.md plus executable Node tests over hub-handout-retry.cjs."
+
+[[spec]]
+id = "gateway-lifecycle"
+title = "Gateway lifecycle: one start at a time, reconcile first, nothing after shutdown"
+kind = "state-machine"
+tool = "quint"
+status = "planned"
+covers = ["server.cjs", "entrypoint.sh"]
+notes = "Model starts over requests, onboarding exits, gateway exits, a reconcile that throws, a doctor that fails, a setup terminal opened mid-start, late Hub answers and SIGTERM: at most one gateway runs or starts, each start reconciles first, and nothing spawns after SIGTERM or while a setup session is live. This keeps two processes from writing the same config and state files at once (gateway-local-only says which config a spawn may use)."
+
+[[spec]]
+id = "setup-terminal-session"
+title = "Setup terminal: secret-gated, one live session, clean exit starts the gateway"
+kind = "protocol"
+tool = "quint"
+status = "planned"
+covers = ["server.cjs", "setup.html"]
+notes = "Model terminal upgrades with a matching, wrong, multi-byte or missing secret, page loads, new and old sockets, input and PTY exits: a session opens only with the non-empty setup secret, input reaches only the live session, the page that carries the secret is served only while the app is unconfigured or onboarding, and only a clean exit on a configured app starts the gateway. The terminal runs commands in the container, so only the setup secret may open it."
+
+[[spec]]
+id = "memory-off-stops-traffic"
+title = "Memory switched off: no request reaches CI-Server"
+kind = "invariant"
+tool = "property"
+status = "planned"
+covers = ["config-reconcile.cjs", "bootstrap-ci-memory.sh", "openclaw-context/plugins/companionintelligence/index.js"]
+notes = "Generate memory slots, CI_SERVER_ENABLED in the container and .env, and where the URL and token are kept, then run reconcile, build the gateway env and drive the plugin's hooks and tools against a recording fetch: with the flag false, no request reaches CI-Server and no ci-memory MCP server is configured, whatever the slot names. Switching Memory off is the person's choice to stop sharing, so every path to CI-Server must follow it."
+
+[[spec]]
+id = "turn-sync-owner-only"
+title = "Turn sync sends only the owner's own exchanges to Memory"
+kind = "algorithm"
+tool = "property"
+status = "planned"
+covers = ["openclaw-context/plugins/companionintelligence/index.js"]
+notes = "Drive agent_end with each trigger and before_compaction over transcripts that mix owner messages, wake, heartbeat and cron prompts, tool results and failed runs: agent_end syncs nothing for heartbeat, cron, memory-flush or failed runs, neither hook syncs a wake, heartbeat or cron prompt or a reply to one, content stays within the length cap, with CI_MEMORY_TURN_ENABLED off neither hook sends a turn, and a CI-Server error never fails the turn. Memory files the user side of each synced turn as the owner's own words."
+
+[[spec]]
+id = "gateway-token-routing"
+title = "Gateway token: set by the proxy, never on hook routes, only in the URL hash"
+kind = "invariant"
+tool = "property"
+status = "planned"
+covers = ["proxy-headers.cjs", "server.cjs"]
+notes = "Generate header maps (any case, forwarded and proxy attribution variants, a client Authorization) and targets around /, // and /hooks: when a gateway token exists it is the only Authorization on non-hook paths and is never added on hook paths, no attribution header survives, and the root redirect puts the token only after # with a query of just the draft and a short-lived tag. The gateway token grants operator access to the gateway."
+
+[[spec]]
+id = "gateway-local-only"
+title = "Gateway: loopback bind and token auth before every spawn"
+kind = "invariant"
+tool = "property"
+status = "planned"
+covers = ["config-reconcile.cjs", "server.cjs"]
+notes = "Generate configs with other bind and auth modes, a missing or empty token and changed allowed origins, plus a reconcile that throws and a doctor that rewrites the file: every gateway the setup server spawns binds to loopback in local mode on the gateway port with token auth and a non-empty token, and the two local origins stay allowed beside the operator's. The gateway must be reachable only through the setup proxy."
+
+[[spec]]
+id = "config-reconcile-convergence"
+title = "Config reconcile: schema-valid, idempotent, keys it does not own kept"
+kind = "invariant"
+tool = "property"
+status = "planned"
+covers = ["config-reconcile.cjs", "bootstrap-ci-memory.sh", "bootstrap-ci-hub-mcp.sh"]
+notes = "Generate configs from the pinned OpenClaw schema plus malformed variants and env maps, and list the keys reconcile owns: every write passes the schema, a second reconcile writes nothing, keys outside the owned set keep the operator's values, a file that does not parse is never written by reconcile and changes only when a usable .bak exists, and a missing file is created only for a configured app. One unknown key makes OpenClaw set the whole file aside."
+
+[[spec]]
+id = "error-reporting-consent"
+title = "Error reporting: off without a DSN or with an opt-out, scrubbed when on"
+kind = "invariant"
+tool = "property"
+status = "planned"
+covers = ["telemetry.cjs", "server.cjs", "Dockerfile", ".github/workflows/docker-publish.yml"]
+notes = "Generate env maps over SENTRY_DSN, CI_LOCAL_ONLY and CI_TELEMETRY, and events with planted secrets (labelled values, Bearer values, prefixed API keys, URL credentials, sensitive keys) plus Hub identity, home paths, queries, host name and time zone: reporting is on exactly when a DSN is set without an opt-out, the SDK never loads otherwise, no planted value survives scrubbing, and the status route never returns the DSN. Released images are built with a DSN, so this decides what leaves every install that has not opted out."
+
+[[spec]]
+id = "dispatch-job-lifecycle"
+title = "Dispatch jobs: claimed once, completed only when stated, well-formed job ids only"
+kind = "protocol"
+tool = "quint"
+status = "planned"
+covers = ["openclaw-context/plugins/companionintelligence/index.js"]
+notes = "Model each job through unclaimed, claimed, running, blocked, completed and failed over wakes, packet fetches, checkpoint tool calls naming any job id, run ends and later heartbeats: a job completes only from a stated status, a failed run checkpoints it as failed, agent_end acts only on the job its newest user message names, the dispatch tools act only on the id the model passes, each job is claimed once per process, and every job request path holds a well-formed job id. A completed job marks the owner's task done."
+
+[[spec]]
+id = "memory-backend-selection"
+title = "Memory backend: one memory runtime, another backend never replaced"
+kind = "invariant"
+tool = "property"
+status = "planned"
+covers = ["config-reconcile.cjs", "bootstrap-ci-memory.sh"]
+notes = "Generate env maps (credentials, opt-out flags, empty strings) and memory slots (unset, empty, the built-in default, CI memory, another backend): at most one memory runtime is on, CI memory never replaces another backend, session-memory is off while CI memory is selected, the ci-memory MCP server exists exactly with credentials and no opt-out and offers exactly the listed intents, and intents come by one path unless CI_INTENTS_ENABLED is set explicitly. Two memory runtimes would both observe the session."
+
+[[spec]]
+id = "memory-connect-gate"
+title = "Memory connect page: asks only undecided people and never traps them"
+kind = "ui-flow"
+tool = "bombadil"
+status = "planned"
+covers = ["server.cjs", "memory-gate.cjs"]
+notes = "Explore page loads, asset requests, Hub answers and errors, Maybe later, Don't ask again and POSTs without the token against a stubbed Hub: the page shows only on a top-level load for an undecided person, any Hub error lets the app open, its link is plain http(s) without credentials, its return address stays on the app's origin without the gateway token, its buttons act only with the per-boot token, and it is never framed. The page asks for consent to connect memory, so it must never trap anyone or act for another site."
+
+[[spec]]
+id = "intent-run-allowlist"
+title = "Intent runs: catalog intents only, by plain name, queued ones not retried"
+kind = "invariant"
+tool = "property"
+status = "planned"
+covers = ["openclaw-context/plugins/companionintelligence/index.js", "openclaw-context/plugins/companionintelligence/intentCatalog.js"]
+notes = "Generate intent names (plain, dotted, with .., /, %, ?, # or non-ASCII) and catalogs (labelled, unlabelled, cached, stale, unavailable): ci_run_intent sends a request only for a privacy-labelled catalog name and only to an execute path under a catalog base, runs nothing while the catalog is unavailable, reports a queued intent as awaiting approval with retry false, and never throws. Only labelled intents carry the owner's privacy and approval rules; with the ci-memory MCP server on, ci_run_intent is off unless CI_INTENTS_ENABLED is set (see memory-backend-selection)."
+
+[[spec]]
+id = "cloud-provider-opt-in"
+title = "Cloud providers: a Hub key adds an option, never the agent's model"
+kind = "algorithm"
+tool = "property"
+status = "planned"
+covers = ["config-reconcile.cjs", "bootstrap-from-hub.sh"]
+notes = "Generate the four Hub cloud key, base URL and model sets (present, absent, changed), hand-written provider entries, model options and primaries: reconcile never sets the primary to a cloud model, each of the four provider entries exists exactly when its key is set, a withdrawn key leaves no model option for its provider and the primary as it was, and a second run changes nothing. Choosing a cloud model, and so sending chats off the appliance, stays with the operator."
+
+[[spec]]
+id = "profile-context-injection"
+title = "Profile context: added to the prompt only when every switch allows it"
+kind = "invariant"
+tool = "property"
+status = "planned"
+covers = ["openclaw-context/plugins/companionintelligence/index.js", "openclaw-context/plugins/companionintelligence/openclaw.plugin.json"]
+notes = "Generate the memory slot, CI_MEMORY_CONTEXT_ENABLED, the plugin config opt-out, a dispatch wake and a fetch result (ok, empty, error, timeout): the profile block is appended exactly when every switch allows it, at most one fetch runs per bootstrap, an error or timeout leaves only the static guidance, and every switch named here can be set in a config that passes the plugin's configSchema. The profile goes into the prompt of whatever model is configured, remote ones included."
+
+[[spec]]
+id = "hub-wake-hooks"
+title = "Hub wake hooks: wired only with the wake secret, operator hooks kept"
+kind = "invariant"
+tool = "property"
+status = "planned"
+covers = ["config-reconcile.cjs", "proxy-headers.cjs", "openclaw-context/plugins/ci-hub/index.js", "openclaw-context/plugins/ci-hub/hub-plugin.mjs"]
+notes = "Generate hooks nodes (absent, an operator's own, ours, with other mappings), env with and without HUB_WAKE_SECRET, and targets around /hooks/wake: with the secret, hooks are on, the token is the env reference and request session keys stay disallowed; without it, no hook config this app wrote remains and operator hooks are unchanged; the proxy renames only the exact /hooks/wake path, keeps the query, and does so only while the Hub wake mapping is present. Hooks start agent turns from outside the chat."
+
+[[spec]]
+id = "hub-tools-gate"
+title = "Hub tools: present only with Hub MCP credentials and no opt-out"
+kind = "invariant"
+tool = "property"
+status = "planned"
+covers = ["config-reconcile.cjs", "bootstrap-ci-hub-mcp.sh"]
+notes = "Generate HUB_URL, HUB_MCP_URL, HUB_MCP_API_KEY and HUB_MCP_ENABLED in the container and .env (set, empty, absent) plus legacy URL forms: the ci-hub MCP server entry and the ci-hub plugin are on exactly while a Hub URL and key are set without an opt-out, the URL ends in /api/mcp exactly once, the key appears only as an env reference, and the boot script and reconcile decide alike for the same inputs. Hub tools act on the appliance, so they follow the Hub's grant."
+
+[[spec]]
+id = "credentials-at-rest"
+title = "Credentials at rest: Hub secrets as env references, owner-only writes"
+kind = "invariant"
+tool = "property"
+status = "planned"
+covers = ["config-reconcile.cjs", "bootstrap-from-hub.sh", "bootstrap-ci-hub-mcp.sh", "bootstrap-ci-memory.sh"]
+notes = "Generate env maps with distinctive secret values, then run reconcile, the bootstrap scripts and the Hub merge over fresh and existing files of any mode: no raw HUB_MCP_API_KEY, CI_SERVER_TOKEN or HUB_WAKE_SECRET value appears in openclaw.json, every write by this app to .env, openclaw.json or the handout record leaves the file at mode 0600, and an embeddings key never survives a change of its base URL. These files hold the gateway token and provider keys."
+
+[[spec]]
+id = "hub-handout-env-merge"
+title = "Hub handout merge: managed keys only, one rename, nothing lost on failure"
+kind = "algorithm"
+tool = "property"
+status = "planned"
+covers = ["bootstrap-from-hub.sh", "config-reconcile.cjs"]
+notes = "Generate .env files, Hub answers (with and without the managed-keys header, extra lines, empty) and outcomes (connect failure, timeout, 2xx, 4xx, 408, 429, 5xx, a local write failure, a gateway token change): unmanaged lines survive, managed keys equal the answer, a failed fetch leaves .env byte for byte, a local write failure leaves .env and the pending marker as they were, otherwise the marker stays exactly when the Hub was unreachable or answered 5xx, 408 or 429, and the token sync changes only OPENCLAW_GATEWAY_TOKEN. .env holds the operator's own settings next to the Hub's."
+
+[[spec]]
+id = "hub-model-selection"
+title = "Model selection: cloud and operator Hub picks kept, Hub-set picks follow the handout"
+kind = "algorithm"
+tool = "property"
+status = "planned"
+covers = ["config-reconcile.cjs"]
+notes = "Model the primary as a pure function of the existing primary, the handout record, the Hub catalog and target, installed models and tool support (true, false, unknown): a cloud primary never changes, an unset or local Ollama primary moves to the Hub primary, a Hub primary moves only when it left the catalog, is reported without tools, equals the recorded primary or, with no record, differs from the Hub target, the Hub Auto entry never stands for an embedding model, and model entries stay within the model's context. An operator's own Hub pick must survive later handouts."
+
+[[spec]]
+id = "local-memory-write-guard"
+title = "Local memory guard: OpenClaw's own memory files stay untouched while CI memory is active"
+kind = "invariant"
+tool = "property"
+status = "planned"
+covers = ["openclaw-context/plugins/companionintelligence/index.js"]
+notes = "Generate tool calls (names, nested params, shell commands with quotes, operators and flags, Windows paths) that hold blocked and allowed references: while CI memory is active, a reference to USER.md, MEMORY.md, memory/*.md or OpenClaw's local memory store blocks the call, memory_store, memory_search and memory_get always pass, prose without a database file name passes, and nothing is blocked while another backend is active. Memory written to local files would never reach CI memory."
+
+[[spec]]
+id = "web-access-defaults"
+title = "Web access defaults: search, fetch and browser on, operator provider kept"
+kind = "invariant"
+tool = "property"
+status = "planned"
+covers = ["config-reconcile.cjs"]
+notes = "Generate configs where each web, browser and plugin switch is absent, off or set by an operator, with search providers and allow lists in every state, and list the keys reconcile forces: after reconcile, search, fetch and the browser are on, DuckDuckGo is the provider only when none was named, a named provider is unchanged, and tools.allow and plugins.allow are extended but never created. Searches leave the appliance, so they go only to the provider the config names."
+
+[[spec]]
+id = "gateway-health-signal"
+title = "Health signal: unhealthy only on repeated quick crashes"
+kind = "state-machine"
+tool = "quint"
+status = "planned"
+covers = ["gateway-health.cjs", "healthcheck.sh", "Dockerfile"]
+notes = "Model spawns, exits with code, signal and run time, health queries and monotonic clock steps: the route reports down only after three unrequested exits in a row with the last two inside the quick-exit window, never during setup or onboarding, a requested stop resets the count, a query never starts the gateway, and the Docker check fails only on a 503. The Hub rolls back an update whose container is not healthy."
+
+[[spec]]
+id = "ci-server-wire-contract"
+title = "CI-Server wire contract: the request and answer shapes the plugin relies on"
+kind = "data-contract"
+tool = "effect-schema"
+status = "planned"
+covers = ["openclaw-context/plugins/companionintelligence/index.js", "openclaw-context/plugins/companionintelligence/intentCatalog.js"]
+notes = "Write schemas for the turn, memory write, search, user context, dispatch packet, checkpoint, intent manifest and queued-error shapes in their current and previous server forms: every body the plugin builds decodes, recorded answers from both versions decode, both queued-error forms decode, and the plugin sends the API key only in the x-api-key header to the configured server and never in an error or tool result. The plugin and CI-Server are released independently."
+
+[[spec]]
+id = "home-and-brew-seeding"
+title = "Home and Homebrew seeding: fill only what is missing, never overwrite"
+kind = "invariant"
+tool = "property"
+status = "planned"
+covers = ["seed-linuxbrew.sh", "entrypoint.sh", "server.cjs"]
+notes = "Generate Homebrew targets (absent, empty, staging only, partly moved, seeded, owned by another user) and home folders, with an interruption at every step: a seeded target is never modified, an interrupted copy is redone on the next boot, home entries that already have content stay untouched, and ownership changes never recurse. These folders hold what the agent and the person installed."
+
+[[spec]]
+id = "release-latest-tag"
+title = "Release tags: latest only moves forward, new tags unique, pin read in full"
+kind = "algorithm"
+tool = "property"
+status = "planned"
+covers = ["scripts/newest-release-tag.sh", "scripts/next-release-tag.sh", "scripts/openclaw-pin.sh", ".github/workflows/docker-publish.yml"]
+notes = "Generate tag sets in YYYY.M.D and YYYY.M.D.N form with malformed tags, and Dockerfile pins with suffixes: :latest goes only to the newest well-formed release by date then sequence, republishing an older tag never moves it, a new tag is greater than every tag of its day, and the pin reads back exactly. An install that follows :latest must never move back to an older release."
+
+[[spec]]
+id = "shipped-plugin-artefacts"
+title = "Shipped plugins: npm package and vendored Hub bundle match their sources"
+kind = "invariant"
+tool = "property"
+status = "planned"
+covers = ["scripts/pack-memory-plugin.sh", "scripts/check-ci-hub-plugin-drift.sh", "openclaw-context/plugins/ci-hub/index.js", "openclaw-context/plugins/ci-hub/hub-plugin.mjs", ".github/workflows/npm-publish.yml"]
+notes = "Generate plugin trees and pairs of packed tarballs that differ only in version fields or in content: the package holds exactly the runtime files and manifest with both version fields stamped, compare reports the same plugin exactly when only version fields differ so an unchanged plugin publishes nothing, staging never writes the working tree, the drift check fails on any byte change in the vendored bundle, and its register() returns synchronously. What ships must be what was tested."
