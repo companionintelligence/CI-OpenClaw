@@ -94,8 +94,10 @@ still fails, so the nightly `openclaw@latest` run shows when upstream fixes it.
 The Hub hands out `DEFAULT_MODEL` in `bootstrap.env`. On every gateway start, `reconcileConfig`
 decides `agents.defaults.model.primary`:
 
-1. A primary that is not `ci-hub/...` (say `anthropic/...` or `ollama/...`) was chosen by an
-   operator and is left alone.
+1. A primary outside `ci-hub/...` and `ollama/...` (say `anthropic/...`) was chosen by an
+   operator and is left alone. An `ollama/...` primary is a downloaded model picked in a
+   chat's model menu. The Hub owns the default, so it goes back to the Hub's choice. The
+   chats on that model go back with it (see below).
 2. A `ci-hub/...` primary that is no longer in the ci-hub catalog, or that the pool reports
    **cannot call tools**, is replaced. A model without tool support fails every agent turn
    with `<model> does not support tools`. Capabilities that could not be read (a failed
@@ -113,6 +115,15 @@ What reconcile last applied is recorded in `/data/.openclaw/ci-hub-handout.json`
 OpenClaw's schema rejects unknown keys in `openclaw.json`. It is rewritten only when the
 handout changes. Deleting it is safe: the next start treats a primary that matches the
 handout as current, and anything else as stale.
+
+OpenClaw 2026.9.1 stores a pick from a chat's model menu twice: on the chat itself
+(`providerOverride` and `modelOverride` in the agent's session store,
+`/data/.openclaw/agents/<agent>/agent/openclaw-agent.sqlite`) and as the agent default. When
+reconcile takes an `ollama/...` default back, it also clears the pick from every chat on that
+same model, so those chats follow Hub Auto again. A chat on another model keeps it. So do
+OpenClaw's automatic fallbacks (`modelOverrideSource: "auto"`) and chats whose harness locks
+the model. Reconcile edits a store only at the session schema it knows (`PRAGMA user_version`
+19). At any other version it logs that it left the chats as they are.
 
 ## Fresh data directory
 

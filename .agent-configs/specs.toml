@@ -193,7 +193,7 @@ kind = "algorithm"
 tool = "property"
 status = "planned"
 covers = ["config-reconcile.cjs"]
-notes = "Model the primary as a pure function of the existing primary, the handout record, the Hub catalog and target, installed models and tool support (true, false, unknown): a cloud primary never changes, an unset or local Ollama primary moves to the Hub primary, a Hub primary moves only when it left the catalog, is reported without tools, equals the recorded primary or, with no record, differs from the Hub target, the Hub Auto entry never stands for an embedding model, and model entries stay within the model's context. An operator's own Hub pick must survive later handouts."
+notes = "Model the primary as a pure function of the existing primary, the handout record, the Hub catalog and target, installed models and tool support (true, false, unknown): a cloud primary never changes, an unset or local Ollama primary moves to the Hub primary and takes the chats whose own pick is that same model with it (any other chat pick, an automatic fallback and a locked selection stay), a Hub primary moves only when it left the catalog, is reported without tools, equals the recorded primary or, with no record, differs from the Hub target, the Hub Auto entry never stands for an embedding model, and model entries stay within the model's context. An operator's own Hub pick must survive later handouts."
 
 [[spec]]
 id = "local-memory-write-guard"

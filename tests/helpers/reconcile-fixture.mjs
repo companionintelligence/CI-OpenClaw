@@ -41,6 +41,7 @@ export const {
   isEmbeddingModel,
   buildOllamaModelEntry,
   resolveAgentPrimary,
+  releaseSessionModelPick,
   HANDOUT_RECORD_FILENAME,
 } = require(path.join(REPO, "config-reconcile.cjs"));
 

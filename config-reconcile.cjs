@@ -503,6 +503,95 @@ function resolveAgentPrimary({
     : decide(hubPrimary, "stale");
 }
 
+/**
+ * The agent session store schema releaseSessionModelPicks knows: `PRAGMA user_version` of
+ * `<data dir>/agents/<id>/agent/openclaw-agent.sqlite` as openclaw 2026.9.1 (the Dockerfile
+ * pin) writes it. A store at any other version is left alone and named in the log, so a pin
+ * bump that changes the layout degrades to the old behaviour instead of a store the gateway
+ * refuses to open.
+ */
+const OPENCLAW_AGENT_STORE_SCHEMA_VERSION = 19;
+
+// The session-entry fields OpenClaw drops when a chat goes back to the agent default
+// (applyModelOverrideToSessionEntry with isDefault, src/sessions/model-overrides.ts in
+// 2026.9.1): the pick itself, the fallback and live-switch state that hang off it, then the
+// runtime model and context budget recorded for the model being left.
+const SESSION_MODEL_PICK_FIELDS = [
+  "providerOverride",
+  "modelOverride",
+  "modelOverrideSource",
+  "modelOverrideRouteResolution",
+  "modelOverrideFallbackOriginProvider",
+  "modelOverrideFallbackOriginModel",
+  "liveModelSwitchPending",
+  "fallbackNotice",
+  "modelProvider",
+  "model",
+  "contextTokens",
+  "contextTokensSource",
+  "contextBudgetStatus",
+];
+const SESSION_AUTH_PROFILE_FIELDS = [
+  "authProfileOverride",
+  "authProfileOverrideSource",
+  "authProfileOverrideCompactionCount",
+];
+
+/** `provider/model` for a chat's own pick, or null when it has none we can read. */
+function sessionModelPickRef(entry) {
+  const model = typeof entry.modelOverride === "string" ? entry.modelOverride.trim() : "";
+  if (!model) return null;
+  const provider = typeof entry.providerOverride === "string" ? entry.providerOverride.trim() : "";
+  if (provider) return `${provider}/${model}`;
+  // Older rows stored the pick as one `provider/model` string.
+  return model.includes("/") ? model : null;
+}
+
+function sameModelRef(a, b) {
+  const split = (ref) => [ref.slice(0, ref.indexOf("/")), ref.slice(ref.indexOf("/") + 1)];
+  const [providerA, modelA] = split(a);
+  const [providerB, modelB] = split(b);
+  return providerA === providerB && sameModelId(modelA, modelB);
+}
+
+/**
+ * A chat's session entry once the default it was picked with has been taken back.
+ *
+ * In 2026.9.1 a pick in a chat's model menu is written twice: to the chat's own session
+ * entry (providerOverride/modelOverride, source "user") and, as a sticky selection, to
+ * agents.defaults.model.primary. When reconcile returns an `ollama/` default to the Hub's
+ * choice (resolveAgentPrimary, "local-catalog"), the chats on that same model are the ones
+ * the pick came from: they go back to the default with it. A chat on any other model keeps
+ * it. So do two kinds of entry OpenClaw itself owns: an automatic fallback (source "auto",
+ * which OpenClaw clears when the primary recovers) and a harness-locked selection.
+ *
+ * Mirrors what the picker does when a chat picks the default: the pick and its runtime
+ * fields go. An auth profile goes too unless it belongs to the provider the chat moves to.
+ *
+ * Pure: no I/O.
+ *
+ * @param {object} entry  One session entry (the JSON in session_nodes.entry_json).
+ * @param {{from: string, to: string}} move  The default taken back and the one it went to.
+ * @param {number} now  Stamped as updatedAt, as OpenClaw's entry writer does on a change.
+ * @returns {object|null}  The entry to write, or null when this chat keeps its model.
+ */
+function releaseSessionModelPick(entry, { from, to }, now) {
+  if (!isPlainObject(entry) || entry.modelSelectionLocked === true) return null;
+  if (entry.modelOverrideSource === "auto") return null;
+  const ref = sessionModelPickRef(entry);
+  if (!ref || !sameModelRef(ref, from)) return null;
+
+  const next = { ...entry };
+  for (const key of SESSION_MODEL_PICK_FIELDS) delete next[key];
+  const toProvider = to.slice(0, to.indexOf("/"));
+  const profile = typeof entry.authProfileOverride === "string" ? entry.authProfileOverride : "";
+  if (!profile.startsWith(`${toProvider}:`)) {
+    for (const key of SESSION_AUTH_PROFILE_FIELDS) delete next[key];
+  }
+  next.updatedAt = now;
+  return next;
+}
+
 // ---------------------------------------------------------------------------
 // The reconciler.
 // ---------------------------------------------------------------------------
@@ -713,6 +802,111 @@ function createConfigReconciler({
     );
     restrictToOwner(HANDOUT_FILE);
     return true;
+  }
+
+  /**
+   * Return the chats still on a taken-back default to the agent default (see
+   * releaseSessionModelPick), in every agent's session store under the data dir.
+   *
+   * Runs only from reconcileConfig, which runs only while the gateway is stopped, so no
+   * writer holds these rows. Each store is one transaction that mirrors OpenClaw's own entry
+   * writer: entry_json and updated_at move together, the current window's runtime-model
+   * projection is cleared with the entry's fields and entry_valid is put back to 1 after the
+   * schema's triggers drop it to 0. A row left at 0 stops the gateway at startup ("invalid
+   * persisted session row requires repair"), which is why nothing outside the transaction
+   * writes. Any failure rolls the store back and is logged; it never fails the reconcile.
+   *
+   * @returns {number} How many chats moved.
+   */
+  function releaseSessionModelPicks(move) {
+    const agentsDir = path.join(configDir, "agents");
+    let agentIds;
+    try {
+      agentIds = fs
+        .readdirSync(agentsDir, { withFileTypes: true })
+        .filter((dirent) => dirent.isDirectory())
+        .map((dirent) => dirent.name);
+    } catch {
+      return 0; // No sessions yet.
+    }
+    let moved = 0;
+    for (const agentId of agentIds) {
+      const storeFile = path.join(agentsDir, agentId, "agent", "openclaw-agent.sqlite");
+      if (!fs.existsSync(storeFile)) continue;
+      let db;
+      try {
+        // Lazy: node:sqlite prints an experimental warning on Node 22 when loaded. Most
+        // boots never get here. OpenClaw itself runs on it, so the image always has it.
+        const { DatabaseSync } = require("node:sqlite");
+        db = new DatabaseSync(storeFile);
+        db.exec("PRAGMA busy_timeout = 5000;");
+        const version = db.prepare("PRAGMA user_version").get().user_version;
+        if (version !== OPENCLAW_AGENT_STORE_SCHEMA_VERSION) {
+          log.warn(
+            `Left the chats in agent ${agentId}'s session store as they are: it uses OpenClaw ` +
+              `session schema ${version}; only schema ${OPENCLAW_AGENT_STORE_SCHEMA_VERSION} ` +
+              `is known. Chats picked onto ${move.from} stay on it until switched by hand.`,
+          );
+          continue;
+        }
+        const now = Date.now();
+        let count = 0;
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          const rows = db
+            .prepare(
+              `SELECT session_key, current_session_id, entry_json FROM session_nodes
+                WHERE entry_valid = 1 AND json_valid(entry_json)
+                  AND json_extract(entry_json, '$.modelOverride') IS NOT NULL`,
+            )
+            .all();
+          const writeEntry = db.prepare(
+            "UPDATE session_nodes SET entry_json = ?, updated_at = ? WHERE session_key = ?",
+          );
+          const markValid = db.prepare(
+            "UPDATE session_nodes SET entry_valid = 1 WHERE session_key = ?",
+          );
+          const clearWindowModel = db.prepare(
+            `UPDATE session_windows SET model_provider = NULL, model = NULL, updated_at = ?
+              WHERE session_id = ? AND session_key = ?`,
+          );
+          for (const row of rows) {
+            const next = releaseSessionModelPick(JSON.parse(row.entry_json), move, now);
+            if (!next) continue;
+            writeEntry.run(JSON.stringify(next), now, row.session_key);
+            markValid.run(row.session_key);
+            clearWindowModel.run(now, row.current_session_id, row.session_key);
+            count += 1;
+          }
+          db.exec("COMMIT");
+        } catch (e) {
+          try {
+            db.exec("ROLLBACK");
+          } catch {
+            // SQLite already rolled back (a full disk, say); report the cause, not this.
+          }
+          throw e;
+        }
+        if (count > 0) {
+          moved += count;
+          log.log(
+            `Patched sessions: ${count} chat(s) in agent ${agentId} on ${move.from} ` +
+              `follow the default ${move.to} again`,
+          );
+        }
+      } catch (e) {
+        log.warn(
+          `Could not return agent ${agentId}'s chats on ${move.from} to ${move.to}: ${e.message}`,
+        );
+      } finally {
+        try {
+          db?.close();
+        } catch {
+          // Already closed, or never opened.
+        }
+      }
+    }
+    return moved;
   }
 
   function ensureConfigDir() {
@@ -1950,6 +2144,8 @@ function createConfigReconciler({
 
     // The handout record to persist once openclaw.json is written (see writeHandoutRecord).
     let pendingHandoutRecord = null;
+    // A downloaded-model default taken back this pass: { from, to } (see releaseSessionModelPicks).
+    let takenBackPick = null;
 
     // Control UI behind the CI app proxy: trust rewritten local Origins.
     // OpenClaw 2026.9.1 removed gateway.controlUi.allowInsecureAuth; device-auth
@@ -2363,6 +2559,10 @@ function createConfigReconciler({
               `Patched config: set default agent model to ${decision.primary}` +
                 (why ? ` (${why})` : ""),
             );
+            // The chats that pick came from go back with it (releaseSessionModelPick).
+            if (decision.reason === "local-catalog") {
+              takenBackPick = { from: was, to: decision.primary };
+            }
           }
         }
         if (decision.hubPrimary) {
@@ -2434,6 +2634,10 @@ function createConfigReconciler({
     if (pendingHandoutRecord) {
       writeHandoutRecord(pendingHandoutRecord);
     }
+    // Also after the config: the chats follow a default that is already on disk.
+    if (takenBackPick) {
+      releaseSessionModelPicks(takenBackPick);
+    }
 
     // Sync gateway token to .env so the proxy always has it
     const token = auth.node.token;
@@ -2456,6 +2660,7 @@ function createConfigReconciler({
     readConfig,
     writeConfig,
     readHandoutRecord,
+    releaseSessionModelPicks,
     ensureConfigDir,
     buildChildEnv,
     applyHubAuthoritativeEnv,
@@ -2505,8 +2710,10 @@ module.exports = {
   CHROMIUM_EXECUTABLE_PATH,
   HOOKS_WAKE_TOKEN_ENV_REF,
   HANDOUT_RECORD_FILENAME,
+  OPENCLAW_AGENT_STORE_SCHEMA_VERSION,
   // Stateless helpers: no I/O, no logging, no injected state.
   resolveAgentPrimary,
+  releaseSessionModelPick,
   isPlainObject,
   ensureRecordPath,
   ensureRecordPathTracked,
