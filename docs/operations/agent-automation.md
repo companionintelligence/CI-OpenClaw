@@ -92,7 +92,9 @@ still fails, so the nightly `openclaw@latest` run shows when upstream fixes it.
 ## How the agent's model follows the Hub
 
 The Hub hands out `DEFAULT_MODEL` in `bootstrap.env`. On every gateway start, `reconcileConfig`
-decides `agents.defaults.model.primary`:
+decides `agents.defaults.model.primary`. The rules below are the `hub-model-selection` entry in
+`.agent-configs/specs.toml`. The `resolveAgentPrimary` and "reconcileConfig follows the Hub
+handout" suites in `tests/config-reconcile.test.mjs` test them.
 
 1. A primary outside `ci-hub/...` and `ollama/...` (say `anthropic/...`) was chosen by an
    operator and is left alone. An `ollama/...` primary is a downloaded model picked in a
@@ -120,10 +122,31 @@ OpenClaw 2026.9.1 stores a pick from a chat's model menu twice: on the chat itse
 (`providerOverride` and `modelOverride` in the agent's session store,
 `/data/.openclaw/agents/<agent>/agent/openclaw-agent.sqlite`) and as the agent default. When
 reconcile takes an `ollama/...` default back, it also clears the pick from every chat on that
-same model, so those chats follow Hub Auto again. A chat on another model keeps it. So do
-OpenClaw's automatic fallbacks (`modelOverrideSource: "auto"`) and chats whose harness locks
-the model. Reconcile edits a store only at the session schema it knows (`PRAGMA user_version`
-19). At any other version it logs that it left the chats as they are.
+same model, so those chats follow Hub Auto again. These keep their model, because their pick
+never set the default:
+
+- a chat on any other model
+- OpenClaw's automatic fallbacks: `modelOverrideSource: "auto"`, or no source with both
+  `modelOverrideFallbackOriginProvider` and `modelOverrideFallbackOriginModel` set (what
+  OpenClaw's `hasUserPinnedModelSelection` counts as a fallback)
+- chats whose harness locks the model (`modelSelectionLocked`)
+- sessions an agent spawned (`spawnedBy` set, or `createdVia: "spawn"`). A chat opened from
+  the dashboard also has a `parentSessionKey`. It does move.
+- every chat while `agents.defaults.modelSelectionScope` is `"session"`. A pick then stays on
+  its chat, so the default did not come from one.
+
+Reconcile saves the move in `/data/.openclaw/ci-hub-chat-release.json` before it writes
+`openclaw.json`. It deletes the file once every agent's store has taken it. If a store is
+held by another process (reconcile waits 250 ms for it), a write fails or the start dies half
+way, the file stays and the next start finishes the move. It does that only while the default
+is a `ci-hub/...` model. Under an operator's cloud default the chats wait. Reconcile edits a
+store only at the session schema it knows (`PRAGMA user_version` 19). At any other version it
+logs once that it left the chats as they are and does not retry.
+
+The `hub-model-selection` spec entry states this rule too. The "releaseSessionModelPick" and
+"reconcileConfig returns chats on the taken-back model to Hub Auto" suites in
+`tests/config-reconcile.test.mjs` test it, including a store held during the start that takes
+the default back.
 
 ## Fresh data directory
 

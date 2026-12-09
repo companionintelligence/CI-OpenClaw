@@ -37,6 +37,7 @@ import {
   cfgPath,
   envPath,
   handoutPath,
+  chatReleasePath,
   rmDir,
   CATALOG,
   OLLAMA_DOWN,
@@ -2437,6 +2438,36 @@ describe("releaseSessionModelPick", () => {
     }
   });
 
+  // openclaw 2026.9.1, hasUserPinnedModelSelection: with no source, a row that names the model
+  // it fell back from is an automatic fallback. Source "user" wins over the origin fields.
+  test("treats a sourceless row with both fallback-origin fields as OpenClaw's own fallback", () => {
+    const { modelOverrideSource: _source, ...sourceless } = picked();
+    const fellBack = {
+      ...sourceless,
+      modelOverrideFallbackOriginProvider: "ci-hub",
+      modelOverrideFallbackOriginModel: "auto",
+    };
+    assert.strictEqual(releaseSessionModelPick(fellBack, take, 2), null);
+    for (const entry of [
+      { ...sourceless, modelOverrideFallbackOriginProvider: "ci-hub" },
+      { ...sourceless, modelOverrideFallbackOriginProvider: "ci-hub", modelOverrideFallbackOriginModel: " " },
+      { ...fellBack, modelOverrideSource: "user" },
+    ]) {
+      assert.ok(releaseSessionModelPick(entry, take, 2), `a user pick: ${JSON.stringify(entry)}`);
+    }
+  });
+
+  // openclaw 2026.9.1 sessions_spawn writes the child's model with source "user" and stamps the
+  // row with spawnedBy and createdVia "spawn". A chat opened from the dashboard also gets a
+  // parentSessionKey (the agent's main session). Its menu pick does set the default.
+  test("leaves a session an agent spawned with its own model, but not a dashboard chat", () => {
+    const spawned = picked({ spawnedBy: "agent:main:main", parentSessionKey: "agent:main:main", spawnDepth: 1 });
+    assert.strictEqual(releaseSessionModelPick(spawned, take, 2), null);
+    assert.strictEqual(releaseSessionModelPick(picked({ createdVia: "spawn" }), take, 2), null);
+    const dashboardChat = picked({ parentSessionKey: "agent:main:main", createdVia: "operator" });
+    assert.ok(releaseSessionModelPick(dashboardChat, take, 2));
+  });
+
   test("keeps an auth profile that belongs to the provider the chat moves to", () => {
     const next = releaseSessionModelPick(
       picked({ authProfileOverride: "ci-hub:default", authProfileOverrideSource: "user" }),
@@ -2498,6 +2529,23 @@ describe("reconcileConfig returns chats on the taken-back model to Hub Auto", ()
       modelOverrideSource: "user",
       modelSelectionLocked: true,
     }),
+    // A fallback written before OpenClaw tracked the source: no source, both origin fields.
+    "agent:main:dashboard:fallback-unsourced": other(6, {
+      providerOverride: "ollama",
+      modelOverride: "llama3.1:8b",
+      modelOverrideFallbackOriginProvider: "ci-hub",
+      modelOverrideFallbackOriginModel: "auto",
+    }),
+    // A subagent the main chat spawned on that model: its pick never set the default.
+    "agent:main:subagent:researcher": other(7, {
+      providerOverride: "ollama",
+      modelOverride: "llama3.1:8b",
+      modelOverrideSource: "user",
+      spawnedBy: "agent:main:main",
+      parentSessionKey: "agent:main:main",
+      spawnDepth: 1,
+      createdVia: "spawn",
+    }),
   };
   const pickedConfig = (primary) => ({ agents: { defaults: { model: { primary } } } });
   const boot = async (dir, baseUrl) => {
@@ -2506,6 +2554,18 @@ describe("reconcileConfig returns chats on the taken-back model to Hub Auto", ()
     await ctx.cfg.reconcileConfig();
     return { ...ctx, sessionLogs: () => ctx.logs.filter((l) => l.startsWith("Patched sessions:")) };
   };
+  // Another connection holding the store's write lock, as a hand-run openclaw command would.
+  const holdStore = (dir) => {
+    const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite");
+    const db = new DatabaseSync(agentStorePath(dir));
+    db.exec("BEGIN IMMEDIATE");
+    return () => {
+      db.exec("ROLLBACK");
+      db.close();
+    };
+  };
+  const MOVED_LOG =
+    "Patched sessions: 1 chat(s) in agent main on ollama/llama3.1:8b follow the default ci-hub/auto again";
 
   test("the chat the pick came from goes back to Hub Auto with the default", async () => {
     await withOllama(CATALOG, async (baseUrl) => {
@@ -2535,6 +2595,7 @@ describe("reconcileConfig returns chats on the taken-back model to Hub Auto", ()
         logs.some((l) => l.includes("1 chat") && l.includes("ollama/llama3.1:8b") && l.includes("ci-hub/auto")),
         "the change says what moved",
       );
+      assert.ok(!fs.existsSync(chatReleasePath(dataDir)), "every store took the move, so nothing is left to retry");
     });
   });
 
@@ -2587,6 +2648,10 @@ describe("reconcileConfig returns chats on the taken-back model to Hub Auto", ()
       assert.strictEqual(readCfg(dataDir).agents.defaults.model.primary, "ci-hub/auto", "the default still moves");
       assert.deepStrictEqual(readAgentStore(dataDir), before);
       assert.ok(logs.some((l) => l.includes("schema 20")), "a skipped store is named");
+      // Left alone on purpose, not failed: no retry, so the warning is not repeated every start.
+      assert.ok(!fs.existsSync(chatReleasePath(dataDir)));
+      const next = await boot(dataDir, baseUrl);
+      assert.ok(!next.logs.some((l) => l.includes("schema 20")));
     });
   });
 
@@ -2605,6 +2670,135 @@ describe("reconcileConfig returns chats on the taken-back model to Hub Auto", ()
       assert.strictEqual(readCfg(dataDir).agents.defaults.model.primary, "ci-hub/auto", "the default still moves");
       assert.deepStrictEqual(readAgentStore(dataDir), before);
       assert.ok(logs.some((l) => l.includes("Could not return") && l.includes("disk I/O error")));
+      assert.ok(fs.existsSync(chatReleasePath(dataDir)), "the move is kept for the next start");
+    });
+  });
+
+  // The store is locked on the start that takes the default back. The next start finds the
+  // default and the handout record already on Hub Auto, so only the saved move brings the
+  // chat back.
+  test("a store another writer holds is finished by the next start", async () => {
+    await withOllama(CATALOG, async (baseUrl) => {
+      dataDir = makeDataDir({ config: pickedConfig("ollama/llama3.1:8b") });
+      fs.writeFileSync(handoutPath(dataDir), JSON.stringify(RECORD));
+      writeAgentStore(dataDir, { "agent:main:main": MAIN, ...KEPT });
+      const before = readAgentStore(dataDir);
+
+      const release = holdStore(dataDir);
+      let first;
+      try {
+        first = await boot(dataDir, baseUrl);
+      } finally {
+        release();
+      }
+      assert.strictEqual(readCfg(dataDir).agents.defaults.model.primary, "ci-hub/auto");
+      assert.deepStrictEqual(readAgentStore(dataDir), before, "nothing moved while the store was held");
+      assert.ok(
+        first.logs.some((l) => l.includes("Could not return agent main's chats") && l.includes("database is locked")),
+        first.logs.join("\n"),
+      );
+      assert.ok(fs.existsSync(chatReleasePath(dataDir)), "the move is kept for the next start");
+
+      const second = await boot(dataDir, baseUrl);
+      const after = readAgentStore(dataDir);
+      assert.ok(!("modelOverride" in after["agent:main:main"].entry), "the next start returns the chat");
+      assert.strictEqual(after["agent:main:main"].entryValid, 1);
+      for (const key of Object.keys(KEPT)) {
+        assert.deepStrictEqual(after[key], before[key], `${key} is not reconcile's to move`);
+      }
+      assert.deepStrictEqual(second.sessionLogs(), [MOVED_LOG]);
+      assert.ok(!fs.existsSync(chatReleasePath(dataDir)), "done, so nothing is left to retry");
+
+      const third = await boot(dataDir, baseUrl);
+      assert.deepStrictEqual(third.sessionLogs(), []);
+      assert.deepStrictEqual(readAgentStore(dataDir), after);
+    });
+  });
+
+  // writeHandoutRecord throws after openclaw.json is written: here because a directory sits
+  // where the record goes. The default is on Hub Auto but the chats are not. The next start
+  // has no record of what was taken back except the saved move.
+  test("a start that fails between the config write and the chats is finished by the next one", async () => {
+    await withOllama(CATALOG, async (baseUrl) => {
+      dataDir = makeDataDir({ config: pickedConfig("ollama/llama3.1:8b") });
+      writeAgentStore(dataDir, { "agent:main:main": MAIN });
+      const before = readAgentStore(dataDir);
+      fs.mkdirSync(handoutPath(dataDir));
+
+      await assert.rejects(boot(dataDir, baseUrl));
+      assert.strictEqual(readCfg(dataDir).agents.defaults.model.primary, "ci-hub/auto");
+      assert.deepStrictEqual(readAgentStore(dataDir), before);
+
+      fs.rmdirSync(handoutPath(dataDir));
+      const { sessionLogs } = await boot(dataDir, baseUrl);
+      assert.ok(!("modelOverride" in readAgentStore(dataDir)["agent:main:main"].entry));
+      assert.deepStrictEqual(sessionLogs(), [MOVED_LOG]);
+      assert.ok(!fs.existsSync(chatReleasePath(dataDir)));
+    });
+  });
+
+  // node:sqlite is synchronous: while a store is busy, the setup server's event loop waits too.
+  test("a held store is left after a short wait, not seconds", () => {
+    dataDir = makeDataDir({ config: null });
+    writeAgentStore(dataDir, { "agent:main:main": MAIN });
+    const { cfg, logs } = makeReconciler(dataDir);
+
+    const release = holdStore(dataDir);
+    const started = performance.now();
+    let result;
+    try {
+      result = cfg.releaseSessionModelPicks(["ollama/llama3.1:8b"], "ci-hub/auto");
+    } finally {
+      release();
+    }
+    const waited = performance.now() - started;
+    assert.deepStrictEqual(result, { moved: 0, settled: false });
+    assert.ok(waited < 2000, `blocked for ${Math.round(waited)} ms`);
+    assert.ok(logs.some((l) => l.includes("database is locked") && l.includes("The next start tries again")));
+  });
+
+  // With modelSelectionScope "session" a pick in a chat stays on that chat (openclaw 2026.9.1,
+  // resolveStickyModelSelectionPolicy), so an ollama/ default did not come from any chat.
+  test("with modelSelectionScope session, the default moves and every chat keeps its pick", async () => {
+    await withOllama(CATALOG, async (baseUrl) => {
+      dataDir = makeDataDir({
+        config: { agents: { defaults: { model: { primary: "ollama/llama3.1:8b" }, modelSelectionScope: "session" } } },
+      });
+      fs.writeFileSync(handoutPath(dataDir), JSON.stringify(RECORD));
+      fs.writeFileSync(
+        chatReleasePath(dataDir),
+        JSON.stringify({ moves: [{ from: "ollama/qwen3:4b", to: "ci-hub/auto" }] }),
+      );
+      writeAgentStore(dataDir, { "agent:main:main": MAIN });
+      const before = readAgentStore(dataDir);
+
+      const { logs, sessionLogs } = await boot(dataDir, baseUrl);
+      assert.strictEqual(readCfg(dataDir).agents.defaults.model.primary, "ci-hub/auto");
+      assert.deepStrictEqual(readAgentStore(dataDir), before);
+      assert.deepStrictEqual(sessionLogs(), []);
+      assert.ok(
+        logs.some((l) => l.includes("ollama/llama3.1:8b") && l.includes('modelSelectionScope is "session"')),
+        "says why the chats stay",
+      );
+      assert.ok(!fs.existsSync(chatReleasePath(dataDir)), "an earlier move is dropped too");
+    });
+  });
+
+  test("a saved move waits while the default is not the Hub's", async () => {
+    await withOllama(CATALOG, async (baseUrl) => {
+      dataDir = makeDataDir({ config: pickedConfig("anthropic/claude-sonnet-4-6") });
+      fs.writeFileSync(
+        chatReleasePath(dataDir),
+        JSON.stringify({ moves: [{ from: "ollama/llama3.1:8b", to: "ci-hub/auto" }] }),
+      );
+      writeAgentStore(dataDir, { "agent:main:main": MAIN });
+      const before = readAgentStore(dataDir);
+
+      const { sessionLogs } = await boot(dataDir, baseUrl);
+      assert.strictEqual(readCfg(dataDir).agents.defaults.model.primary, "anthropic/claude-sonnet-4-6");
+      assert.deepStrictEqual(readAgentStore(dataDir), before, "a chat never follows a cloud default it did not pick");
+      assert.deepStrictEqual(sessionLogs(), []);
+      assert.ok(fs.existsSync(chatReleasePath(dataDir)), "the move waits for a Hub default");
     });
   });
 
