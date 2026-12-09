@@ -27,12 +27,12 @@ const HOOKS_PATH_PREFIX = "/hooks";
  * Where the Hub's wake goes on the gateway: OpenClaw's hook mapping of that name, which
  * config-reconcile.cjs writes (HUB_WAKE_MAPPING_PATH there; the two must stay equal).
  *
- * The Hub posts to `/hooks/wake` (its listing's `wake_endpoint`). OpenClaw's own wake route
- * queues the text on the main session, while the heartbeat it asks for runs in the
- * `<main>:heartbeat` session and reads only what waits there, so the agent never saw the
- * Hub's text (CI-OpenClaw#114). The mapping queues it on the heartbeat's session. A mapping
- * cannot take the name `wake` (OpenClaw's own route answers first), so the proxy renames the
- * path. Only that exact path: `/hooks/agent` and any other hook keep their own.
+ * The Hub posts to `/hooks/wake` (its listing's `wake_endpoint`). A mapping cannot take the
+ * name `wake` (OpenClaw's own route answers first), so the proxy renames the path onto the
+ * mapping config-reconcile writes. That mapping wakes the main session (`mode: now`) and
+ * does not set a side-session key: OpenClaw 2026.12 no longer runs an isolated heartbeat
+ * that would read one (CI-OpenClaw#114 was that older executor). Only that exact path:
+ * `/hooks/agent` and any other hook keep their own.
  */
 const HUB_WAKE_MAPPING_PATH = "ci-hub-wake";
 

@@ -1,7 +1,9 @@
 # OpenClaw Docker Image for Umbrel
 # Self-hosted personal AI assistant with web-based setup
 
-FROM node:22-trixie-slim
+# OpenClaw 2026.9.3 and later require Node >=24.16.0 <25 (or >=26.1.0).
+# node:24-trixie-slim was v24.23.0 when this pin moved to 2026.12.6.
+FROM node:24-trixie-slim
 
 # Install global deps.
 #
@@ -42,18 +44,26 @@ RUN mkdir -p /data && chown node:node /data
 #
 # This pin and the `FROM node:` base at the top of this file are coupled: openclaw
 # declares `engines.node` and its preinstall script hard-errors on an unsupported
-# Node, so a pin the base cannot run fails this RUN outright. 2026.9.3 dropped
-# Node 22 (`>=24.16.0 <25 || >=26.1.0`), so this base caps the pin at 2026.9.2 —
-# moving past it needs the base on node:24 in the same commit. Check before bumping:
+# Node, so a pin the base cannot run fails this RUN outright. Check before bumping:
 #   npm view openclaw@<new-version> engines.node
-RUN npm install -g openclaw@2026.9.1
+# 2026.12.6 requires >=24.16.0 <25 || >=26.1.0, which node:24-trixie-slim satisfies.
+# Node 24's npm blocks dependency install scripts until named in --allow-scripts.
+# OpenClaw's own postinstall prunes the bundled plugin tree; esbuild's builds
+# its binary. Without this list the image ships a CLI whose native pieces and
+# bundled plugins never finished installing.
+RUN npm install -g --allow-scripts=openclaw,esbuild,protobufjs,@google/genai openclaw@2026.12.6
 
 # Redirect future npm global installs to persistent volume
 ENV NPM_CONFIG_PREFIX=/data/.npm-global
 
 # Install setup server dependencies (node-pty needs build tools, do this as root)
 COPY package.json package-lock.json /app/
-RUN cd /app && npm ci --omit=dev && chown -R node:node /data
+# Same allow-scripts gate as the Hermes image: node-pty's prebuild does not run
+# until the package is approved, and the terminal needs that native module.
+RUN cd /app && npm ci --omit=dev \
+ && npm install-scripts approve node-pty \
+ && npm rebuild node-pty \
+ && chown -R node:node /data
 
 # Switch to non-root user
 RUN echo "node ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers
@@ -123,11 +133,11 @@ COPY openclaw-context /app/openclaw-context
 # upgrades and existing volumes still get free web_search via reconcile. Version
 # must match the openclaw@ pin above.
 RUN sudo mkdir -p /app/openclaw-context/plugins/duckduckgo \
-  && npm pack @openclaw/duckduckgo-plugin@2026.9.1 --pack-destination /tmp \
-  && sudo tar -xzf /tmp/openclaw-duckduckgo-plugin-2026.9.1.tgz \
+  && npm pack @openclaw/duckduckgo-plugin@2026.12.6 --pack-destination /tmp \
+  && sudo tar -xzf /tmp/openclaw-duckduckgo-plugin-2026.12.6.tgz \
        -C /app/openclaw-context/plugins/duckduckgo --strip-components=1 \
   && sudo chown -R node:node /app/openclaw-context/plugins/duckduckgo \
-  && rm -f /tmp/openclaw-duckduckgo-plugin-2026.9.1.tgz
+  && rm -f /tmp/openclaw-duckduckgo-plugin-2026.12.6.tgz
 RUN sudo chmod +x /app/bootstrap-from-hub.sh /app/bootstrap-ci-memory.sh /app/bootstrap-ci-hub-mcp.sh /app/entrypoint.sh /app/healthcheck.sh /app/seed-linuxbrew.sh
 
 # Move home to skeleton

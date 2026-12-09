@@ -487,11 +487,9 @@ describe("ensureHooksWake", () => {
     assert.strictEqual(ctx.cfg.ensureHooksWake(config, WAKE), false);
   });
 
-  // CI-OpenClaw#114: OpenClaw's own /hooks/wake queues the text on the main session, and the
-  // heartbeat it asks for runs in `<main>:heartbeat` (isolatedSession) and reads only what waits
-  // there. The Hub's wake goes through this mapping instead (the proxy renames the path), so the
-  // text lands where the heartbeat reads it.
-  test("routes the Hub's wake through a mapping onto the heartbeat's own session", () => {
+  // OpenClaw 2026.12 admits wake mode "now" as an ordinary event on the main session.
+  // A `<main>:heartbeat` sessionKey would hide the text: that isolated executor is gone.
+  test("routes the Hub's wake onto the main session", () => {
     const config = {};
     ctx.cfg.ensureHooksWake(config, WAKE);
     assert.deepStrictEqual(config.hooks.mappings, [
@@ -500,24 +498,20 @@ describe("ensureHooksWake", () => {
         match: { path: "ci-hub-wake" },
         action: "wake",
         wakeMode: "now",
-        sessionKey: "main:heartbeat",
         textTemplate: "{{text}}",
       },
     ]);
   });
 
-  test("names the heartbeat session after session.mainKey when one is set", () => {
+  test("does not follow session.mainKey onto a side session", () => {
     const config = { session: { mainKey: "work" } };
     ctx.cfg.ensureHooksWake(config, WAKE);
-    assert.strictEqual(config.hooks.mappings[0].sessionKey, "work:heartbeat");
+    assert.strictEqual("sessionKey" in config.hooks.mappings[0], false);
   });
 
-  // Heartbeats in the main session (an operator's isolatedSession: false) already read
-  // OpenClaw's own wake there, so the mapping must not move the text to a side session.
-  test("leaves the session to OpenClaw when heartbeats are not isolated", () => {
-    const config = { agents: { defaults: { heartbeat: { isolatedSession: false } } } };
+  test("does not keep a legacy heartbeat side session", () => {
+    const config = { agents: { defaults: { heartbeat: { isolatedSession: true } } } };
     ctx.cfg.ensureHooksWake(config, WAKE);
-    assert.strictEqual(config.hooks.mappings[0].id, "ci-hub-wake");
     assert.strictEqual("sessionKey" in config.hooks.mappings[0], false);
   });
 
@@ -555,9 +549,9 @@ describe("ensureHooksWake", () => {
   test("puts back a Hub mapping someone edited", () => {
     const config = {};
     ctx.cfg.ensureHooksWake(config, WAKE);
-    config.hooks.mappings[0].sessionKey = "main";
+    config.hooks.mappings[0].sessionKey = "main:heartbeat";
     assert.strictEqual(ctx.cfg.ensureHooksWake(config, WAKE), true);
-    assert.strictEqual(config.hooks.mappings[0].sessionKey, "main:heartbeat");
+    assert.strictEqual("sessionKey" in config.hooks.mappings[0], false);
     assert.strictEqual(config.hooks.mappings.length, 1);
   });
 
@@ -933,10 +927,10 @@ describe("memory wiring", () => {
     assert.strictEqual(ctx.cfg.ensureWebAccessDefaults(config), false);
   });
 
-  test("ensureContextBudgetDefaults isolates heartbeats and turns on precheck, pruning, safeguard", () => {
+  test("ensureContextBudgetDefaults drops legacy heartbeat and turns on precheck, pruning, safeguard", () => {
     const config = { agents: { defaults: { model: { primary: "ci-hub/auto" } } } };
     assert.strictEqual(ctx.cfg.ensureContextBudgetDefaults(config), true);
-    assert.strictEqual(config.agents.defaults.heartbeat.isolatedSession, true);
+    assert.strictEqual("heartbeat" in config.agents.defaults, false);
     assert.strictEqual(config.agents.defaults.compaction.mode, "safeguard");
     assert.strictEqual(config.agents.defaults.compaction.midTurnPrecheck.enabled, true);
     assert.deepStrictEqual(config.agents.defaults.contextPruning, {
@@ -948,7 +942,7 @@ describe("memory wiring", () => {
     assert.strictEqual(ctx.cfg.ensureContextBudgetDefaults(config), false);
   });
 
-  test("ensureContextBudgetDefaults keeps an operator's explicit choices", () => {
+  test("ensureContextBudgetDefaults drops legacy heartbeat and keeps other explicit choices", () => {
     const config = {
       agents: {
         defaults: {
@@ -958,9 +952,14 @@ describe("memory wiring", () => {
         },
       },
     };
-    const before = structuredClone(config);
+    assert.strictEqual(ctx.cfg.ensureContextBudgetDefaults(config), true);
+    assert.strictEqual("heartbeat" in config.agents.defaults, false);
+    assert.deepStrictEqual(config.agents.defaults.compaction, {
+      mode: "default",
+      midTurnPrecheck: { enabled: false },
+    });
+    assert.deepStrictEqual(config.agents.defaults.contextPruning, { mode: "off" });
     assert.strictEqual(ctx.cfg.ensureContextBudgetDefaults(config), false);
-    assert.deepStrictEqual(config, before);
   });
 
   test("ensureContextBudgetDefaults turns compaction back on unless CI_OPENCLAW_COMPACTION=off", () => {
@@ -3050,7 +3049,7 @@ describe("malformed nodes on an inactive feature path", () => {
     }
     assert.strictEqual(config.tools.web.search.provider, "duckduckgo");
     assert.ok(config.tools.alsoAllow.includes("browser"));
-    assert.strictEqual(config.agents.defaults.heartbeat.isolatedSession, true);
+    assert.strictEqual("heartbeat" in (config.agents.defaults || {}), false);
     assert.strictEqual(config.agents.defaults.compaction.midTurnPrecheck.enabled, true);
   });
 
