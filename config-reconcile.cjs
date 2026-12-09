@@ -567,6 +567,34 @@ function sameModelRef(a, b) {
   return providerA === providerB && sameModelId(modelA, modelB);
 }
 
+const isNonBlankString = (value) => typeof value === "string" && value.trim() !== "";
+
+/**
+ * Whether OpenClaw counts a chat's pick as its own automatic fallback rather than a choice.
+ * Mirrors hasUserPinnedModelSelection in 2026.9.1
+ * (src/config/sessions/model-override-provenance.ts): source "user" is a choice and source
+ * "auto" a fallback. Without either, a row that names the model it fell back from (both
+ * fallback-origin fields set) is a fallback written before the source was tracked.
+ */
+function isAutomaticModelFallback(entry) {
+  if (entry.modelOverrideSource === "user") return false;
+  if (entry.modelOverrideSource === "auto") return true;
+  return (
+    isNonBlankString(entry.modelOverrideFallbackOriginProvider) &&
+    isNonBlankString(entry.modelOverrideFallbackOriginModel)
+  );
+}
+
+/**
+ * Whether an agent created this session (sessions_spawn, an ACP spawn). Its model came with the
+ * spawn, not from the chat menu, so it never set the default. OpenClaw 2026.9.1 stamps these
+ * with spawnedBy and createdVia "spawn". parentSessionKey alone says nothing: sessions.create
+ * gives a chat opened from the dashboard the agent's main session as its parent.
+ */
+function isSpawnedSession(entry) {
+  return isNonBlankString(entry.spawnedBy) || entry.createdVia === "spawn";
+}
+
 /**
  * A chat's session entry once the default it was picked with has been taken back.
  *
@@ -575,8 +603,9 @@ function sameModelRef(a, b) {
  * agents.defaults.model.primary. When reconcile returns an `ollama/` default to the Hub's
  * choice (resolveAgentPrimary, "local-catalog"), the chats on that same model are the ones
  * the pick came from: they go back to the default with it. A chat on any other model keeps
- * it. So do two kinds of entry OpenClaw itself owns: an automatic fallback (source "auto",
- * which OpenClaw clears when the primary recovers) and a harness-locked selection.
+ * it. So do the entries whose pick never set the default: an automatic fallback (see
+ * isAutomaticModelFallback; OpenClaw clears it when the primary recovers), a harness-locked
+ * selection and a session an agent spawned with its own model (see isSpawnedSession).
  *
  * Mirrors what the picker does when a chat picks the default: the pick and its runtime
  * fields go. An auth profile goes too unless it belongs to the provider the chat moves to.
@@ -590,7 +619,7 @@ function sameModelRef(a, b) {
  */
 function releaseSessionModelPick(entry, { from, to }, now) {
   if (!isPlainObject(entry) || entry.modelSelectionLocked === true) return null;
-  if (entry.modelOverrideSource === "auto") return null;
+  if (isAutomaticModelFallback(entry) || isSpawnedSession(entry)) return null;
   const ref = sessionModelPickRef(entry);
   if (!ref || !sameModelRef(ref, from)) return null;
 
@@ -2716,9 +2745,23 @@ function createConfigReconciler({
     // The chats on a taken-back default go back with it: the move this pass made plus any an
     // earlier start did not finish (readChatRelease). Saved BEFORE the config, so a start that
     // dies or fails anywhere between the config write and the last store's commit leaves the
-    // move for the next one.
+    // move for the next one. With modelSelectionScope "session" a pick in a chat never sets
+    // the default, so no chat's pick is the one being taken back.
     let chatMoves = readChatRelease();
-    if (
+    if (config.agents?.defaults?.modelSelectionScope === "session") {
+      const left = new Set(
+        [...chatMoves, ...(takenBackPick ? [takenBackPick] : [])].map((move) => move.from),
+      );
+      if (left.size > 0) {
+        log.log(
+          `Left the chats on ${[...left].join(", ")} as they are: ` +
+            `agents.defaults.modelSelectionScope is "session", so a pick in a chat never set ` +
+            "the default",
+        );
+      }
+      if (chatMoves.length > 0) writeChatRelease([]);
+      chatMoves = [];
+    } else if (
       takenBackPick &&
       !chatMoves.some((move) => sameModelRef(move.from, takenBackPick.from))
     ) {
