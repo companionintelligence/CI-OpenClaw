@@ -43,6 +43,7 @@ export const {
   resolveAgentPrimary,
   releaseSessionModelPick,
   HANDOUT_RECORD_FILENAME,
+  CHAT_RELEASE_FILENAME,
 } = require(path.join(REPO, "config-reconcile.cjs"));
 
 // The three vendored plugin dirs really exist in a checkout, so fs.existsSync in
@@ -80,6 +81,7 @@ export function makeDataDir({ config = {}, env = {} } = {}) {
 export const cfgPath = (dir) => path.join(dir, "openclaw.json");
 export const envPath = (dir) => path.join(dir, ".env");
 export const handoutPath = (dir) => path.join(dir, HANDOUT_RECORD_FILENAME);
+export const chatReleasePath = (dir) => path.join(dir, CHAT_RELEASE_FILENAME);
 export const readCfg = (dir) => JSON.parse(fs.readFileSync(cfgPath(dir), "utf8"));
 export const rmDir = (dir) => {
   if (dir) fs.rmSync(dir, { recursive: true, force: true });

@@ -102,6 +102,11 @@ const HUB_CLOUD_PROVIDER_SPECS = [
 
 /** Sidecar in the data dir recording the last Hub handout applied (see readHandoutRecord). */
 const HANDOUT_RECORD_FILENAME = "ci-hub-handout.json";
+/**
+ * Sidecar in the data dir listing taken-back defaults whose chats have not all gone back to
+ * the Hub default yet (see readChatRelease). Gone once every session store has taken the move.
+ */
+const CHAT_RELEASE_FILENAME = "ci-hub-chat-release.json";
 
 const HUB_AUTHORITATIVE_ENV_KEYS = [
   "CI_SERVER_URL",
@@ -512,6 +517,14 @@ function resolveAgentPrimary({
  */
 const OPENCLAW_AGENT_STORE_SCHEMA_VERSION = 19;
 
+/**
+ * How long a session-store write waits for another writer (a hand-run openclaw command, say)
+ * before reconcile leaves that store for the next start. node:sqlite is synchronous, so the
+ * wait stalls the setup server's event loop. Short, because the move is retried anyway (see
+ * readChatRelease).
+ */
+const SESSION_STORE_BUSY_TIMEOUT_MS = 250;
+
 // The session-entry fields OpenClaw drops when a chat goes back to the agent default
 // (applyModelOverrideToSessionEntry with isDefault, src/sessions/model-overrides.ts in
 // 2026.9.1): the pick itself, the fallback and live-switch state that hang off it, then the
@@ -636,6 +649,7 @@ function createConfigReconciler({
   // quarantines the whole file. Deliberately not named `openclaw.json.*`, which is
   // OpenClaw's namespace for its backups and quarantine snapshots.
   const HANDOUT_FILE = path.join(configDir, HANDOUT_RECORD_FILENAME);
+  const CHAT_RELEASE_FILE = path.join(configDir, CHAT_RELEASE_FILENAME);
 
   const CI_PLUGIN_PATH = pluginPaths.ciRuntime;
   const CI_MEMORY_PLUGIN_PATH = pluginPaths.ciMemory;
@@ -805,20 +819,81 @@ function createConfigReconciler({
   }
 
   /**
+   * The taken-back defaults whose chats have not all gone back yet: `[{ from, to }]`, `from`
+   * the `ollama/` default reconcile took back and `to` the Hub default it went to then. Empty
+   * when there is nothing left to do or the file is missing or unreadable.
+   *
+   * reconcileConfig saves a move here before it writes openclaw.json and clears it only once
+   * every session store has taken it. Without the file, a start that died or failed after the
+   * config write (a locked store, an I/O error, writeHandoutRecord throwing) left those chats
+   * on the downloaded model for good: the next start finds the default already on the Hub's
+   * choice and takes nothing back.
+   */
+  function readChatRelease() {
+    try {
+      const record = JSON.parse(fs.readFileSync(CHAT_RELEASE_FILE, "utf8"));
+      if (isPlainObject(record) && Array.isArray(record.moves)) {
+        return record.moves
+          .filter(
+            (move) =>
+              isPlainObject(move) &&
+              typeof move.from === "string" &&
+              // Only what local-catalog takes back. Anything else was never ours to move.
+              /^ollama\/./.test(move.from) &&
+              typeof move.to === "string",
+          )
+          .map(({ from, to }) => ({ from, to }));
+      }
+    } catch {
+      // Missing or unreadable: nothing left to do.
+    }
+    return [];
+  }
+
+  /**
+   * Save the moves still to finish (see readChatRelease), or remove the file when none are
+   * left. Best-effort: a failure is logged and never stops the reconcile. A move that could not
+   * be saved still runs on this start; only its retry is lost. A file that could not be
+   * removed is retried for nothing, since a finished move matches no chat.
+   */
+  function writeChatRelease(moves) {
+    try {
+      if (moves.length === 0) {
+        fs.rmSync(CHAT_RELEASE_FILE, { force: true });
+        return;
+      }
+      fs.writeFileSync(
+        CHAT_RELEASE_FILE,
+        JSON.stringify({ moves, recordedAt: new Date().toISOString() }, null, 2) + "\n",
+        { mode: 0o600 },
+      );
+      restrictToOwner(CHAT_RELEASE_FILE);
+    } catch (e) {
+      log.warn(`Could not update ${CHAT_RELEASE_FILENAME}: ${e.message}`);
+    }
+  }
+
+  /**
    * Return the chats still on a taken-back default to the agent default (see
    * releaseSessionModelPick), in every agent's session store under the data dir.
    *
-   * Runs only from reconcileConfig, which runs only while the gateway is stopped, so no
-   * writer holds these rows. Each store is one transaction that mirrors OpenClaw's own entry
-   * writer: entry_json and updated_at move together, the current window's runtime-model
-   * projection is cleared with the entry's fields and entry_valid is put back to 1 after the
-   * schema's triggers drop it to 0. A row left at 0 stops the gateway at startup ("invalid
-   * persisted session row requires repair"), which is why nothing outside the transaction
-   * writes. Any failure rolls the store back and is logged; it never fails the reconcile.
+   * Runs only from reconcileConfig, which runs only while the gateway is stopped. Another
+   * writer can still hold a store (an openclaw command run by hand), so each store waits at
+   * most SESSION_STORE_BUSY_TIMEOUT_MS and is otherwise left for the next start. Each store is
+   * one transaction that mirrors OpenClaw's own entry writer: entry_json and updated_at move
+   * together, the current window's runtime-model projection is cleared with the entry's fields
+   * and entry_valid is put back to 1 after the schema's triggers drop it to 0. A row left at 0
+   * stops the gateway at startup ("invalid persisted session row requires repair"), which is
+   * why nothing outside the transaction writes. Any failure rolls the store back and is
+   * logged; it never fails the reconcile.
    *
-   * @returns {number} How many chats moved.
+   * @param {string[]} froms  The `ollama/` defaults taken back.
+   * @param {string} to  The default the chats follow now.
+   * @returns {{moved: number, settled: boolean}}  How many chats moved and whether every
+   *   store is done with: committed, or left alone on purpose (no store, another schema).
+   *   False means a store failed and the move should be tried again on the next start.
    */
-  function releaseSessionModelPicks(move) {
+  function releaseSessionModelPicks(froms, to) {
     const agentsDir = path.join(configDir, "agents");
     let agentIds;
     try {
@@ -826,10 +901,15 @@ function createConfigReconciler({
         .readdirSync(agentsDir, { withFileTypes: true })
         .filter((dirent) => dirent.isDirectory())
         .map((dirent) => dirent.name);
-    } catch {
-      return 0; // No sessions yet.
+    } catch (e) {
+      if (e.code === "ENOENT") return { moved: 0, settled: true }; // No sessions yet.
+      log.warn(
+        `Could not list the agents' session stores: ${e.message}. The next start tries again.`,
+      );
+      return { moved: 0, settled: false };
     }
     let moved = 0;
+    let settled = true;
     for (const agentId of agentIds) {
       const storeFile = path.join(agentsDir, agentId, "agent", "openclaw-agent.sqlite");
       if (!fs.existsSync(storeFile)) continue;
@@ -839,18 +919,19 @@ function createConfigReconciler({
         // boots never get here. OpenClaw itself runs on it, so the image always has it.
         const { DatabaseSync } = require("node:sqlite");
         db = new DatabaseSync(storeFile);
-        db.exec("PRAGMA busy_timeout = 5000;");
+        db.exec(`PRAGMA busy_timeout = ${SESSION_STORE_BUSY_TIMEOUT_MS};`);
         const version = db.prepare("PRAGMA user_version").get().user_version;
         if (version !== OPENCLAW_AGENT_STORE_SCHEMA_VERSION) {
+          // Left alone on purpose, so not retried: this code will never edit that schema.
           log.warn(
             `Left the chats in agent ${agentId}'s session store as they are: it uses OpenClaw ` +
               `session schema ${version}; only schema ${OPENCLAW_AGENT_STORE_SCHEMA_VERSION} ` +
-              `is known. Chats picked onto ${move.from} stay on it until switched by hand.`,
+              `is known. Chats picked onto ${froms.join(", ")} stay on it until switched by hand.`,
           );
           continue;
         }
         const now = Date.now();
-        let count = 0;
+        const counts = new Map();
         db.exec("BEGIN IMMEDIATE");
         try {
           const rows = db
@@ -871,12 +952,16 @@ function createConfigReconciler({
               WHERE session_id = ? AND session_key = ?`,
           );
           for (const row of rows) {
-            const next = releaseSessionModelPick(JSON.parse(row.entry_json), move, now);
-            if (!next) continue;
-            writeEntry.run(JSON.stringify(next), now, row.session_key);
-            markValid.run(row.session_key);
-            clearWindowModel.run(now, row.current_session_id, row.session_key);
-            count += 1;
+            const entry = JSON.parse(row.entry_json);
+            for (const from of froms) {
+              const next = releaseSessionModelPick(entry, { from, to }, now);
+              if (!next) continue;
+              writeEntry.run(JSON.stringify(next), now, row.session_key);
+              markValid.run(row.session_key);
+              clearWindowModel.run(now, row.current_session_id, row.session_key);
+              counts.set(from, (counts.get(from) ?? 0) + 1);
+              break;
+            }
           }
           db.exec("COMMIT");
         } catch (e) {
@@ -887,16 +972,18 @@ function createConfigReconciler({
           }
           throw e;
         }
-        if (count > 0) {
+        for (const [from, count] of counts) {
           moved += count;
           log.log(
-            `Patched sessions: ${count} chat(s) in agent ${agentId} on ${move.from} ` +
-              `follow the default ${move.to} again`,
+            `Patched sessions: ${count} chat(s) in agent ${agentId} on ${from} ` +
+              `follow the default ${to} again`,
           );
         }
       } catch (e) {
+        settled = false;
         log.warn(
-          `Could not return agent ${agentId}'s chats on ${move.from} to ${move.to}: ${e.message}`,
+          `Could not return agent ${agentId}'s chats on ${froms.join(", ")} to ${to}: ` +
+            `${e.message}. The next start tries again.`,
         );
       } finally {
         try {
@@ -906,7 +993,7 @@ function createConfigReconciler({
         }
       }
     }
-    return moved;
+    return { moved, settled };
   }
 
   function ensureConfigDir() {
@@ -2144,7 +2231,7 @@ function createConfigReconciler({
 
     // The handout record to persist once openclaw.json is written (see writeHandoutRecord).
     let pendingHandoutRecord = null;
-    // A downloaded-model default taken back this pass: { from, to } (see releaseSessionModelPicks).
+    // A downloaded-model default taken back this pass: { from, to } (see readChatRelease).
     let takenBackPick = null;
 
     // Control UI behind the CI app proxy: trust rewritten local Origins.
@@ -2626,6 +2713,19 @@ function createConfigReconciler({
       log.log("Patched config: replaced malformed plugins.slots node with an empty record");
     }
 
+    // The chats on a taken-back default go back with it: the move this pass made plus any an
+    // earlier start did not finish (readChatRelease). Saved BEFORE the config, so a start that
+    // dies or fails anywhere between the config write and the last store's commit leaves the
+    // move for the next one.
+    let chatMoves = readChatRelease();
+    if (
+      takenBackPick &&
+      !chatMoves.some((move) => sameModelRef(move.from, takenBackPick.from))
+    ) {
+      chatMoves = [...chatMoves, takenBackPick];
+      writeChatRelease(chatMoves);
+    }
+
     if (changed) {
       writeConfig(config);
     }
@@ -2634,9 +2734,19 @@ function createConfigReconciler({
     if (pendingHandoutRecord) {
       writeHandoutRecord(pendingHandoutRecord);
     }
-    // Also after the config: the chats follow a default that is already on disk.
-    if (takenBackPick) {
-      releaseSessionModelPicks(takenBackPick);
+    // Also after the config: the chats follow a default that is already on disk. Only a Hub
+    // default, though. Under an operator's cloud primary, or a take-back that did not land
+    // (the pool was unreachable), the chats wait: they would follow a default nobody picked
+    // for them.
+    if (chatMoves.length > 0) {
+      const primary = config.agents?.defaults?.model?.primary;
+      if (typeof primary === "string" && primary.startsWith("ci-hub/")) {
+        const { settled } = releaseSessionModelPicks(
+          chatMoves.map((move) => move.from),
+          primary,
+        );
+        if (settled) writeChatRelease([]);
+      }
     }
 
     // Sync gateway token to .env so the proxy always has it
@@ -2660,6 +2770,7 @@ function createConfigReconciler({
     readConfig,
     writeConfig,
     readHandoutRecord,
+    readChatRelease,
     releaseSessionModelPicks,
     ensureConfigDir,
     buildChildEnv,
@@ -2710,7 +2821,9 @@ module.exports = {
   CHROMIUM_EXECUTABLE_PATH,
   HOOKS_WAKE_TOKEN_ENV_REF,
   HANDOUT_RECORD_FILENAME,
+  CHAT_RELEASE_FILENAME,
   OPENCLAW_AGENT_STORE_SCHEMA_VERSION,
+  SESSION_STORE_BUSY_TIMEOUT_MS,
   // Stateless helpers: no I/O, no logging, no injected state.
   resolveAgentPrimary,
   releaseSessionModelPick,
