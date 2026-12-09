@@ -1184,46 +1184,33 @@ function createConfigReconciler({
   }
 
   /**
-   * The mapping the Hub's wake goes through, so its text reaches the heartbeat turn it asks for.
+   * The mapping the Hub's wake goes through.
    *
-   * OpenClaw's own `POST /hooks/wake` queues the text on the agent's MAIN session and asks
-   * for a heartbeat. Heartbeats here run in their own `<main>:heartbeat` session
-   * (`heartbeat.isolatedSession`, ensureContextBudgetDefaults), and in 2026.9.1 the heartbeat
-   * runner reads only the wake events queued on that session (heartbeat-runner preflight,
-   * `shouldInspectWakePendingEvents`). So every Hub wake ran a bare "[OpenClaw heartbeat poll]"
-   * turn, the agent answered NO_REPLY, and the text sat on the main session unread
-   * (CI-OpenClaw#114).
+   * OpenClaw 2026.12 admits `POST /hooks/wake` with `mode: "now"` as an ordinary session
+   * event on the agent's main session. The old `<main>:heartbeat` side session was only
+   * where an isolated heartbeat read its queue (CI-OpenClaw#114). That executor is gone:
+   * proactive checks are automations, and `agents.defaults.heartbeat` is no longer schema.
+   * A mapping `sessionKey` of `main:heartbeat` would hide the Hub's text on a session
+   * nothing reads. Leaving `sessionKey` unset keeps the wake on the main session.
    *
-   * A mapping's static `sessionKey` puts the text on the heartbeat session instead. Static
-   * keys need no `allowRequestSessionKey`, which stays pinned off below. `<main>` follows
-   * `session.mainKey`, as OpenClaw names the session.
-   *
-   * An operator who sets `isolatedSession: false` (ensureContextBudgetDefaults keeps that
-   * choice) has heartbeats run IN the main session, where OpenClaw's own wake already puts
-   * the text. A `:heartbeat` key there would move Hub wakes into a side session the user
-   * never sees, so the mapping leaves the session to OpenClaw. Unset counts as isolated:
-   * this runs before ensureContextBudgetDefaults writes the default.
+   * The mapping itself stays. A mapping cannot take the name `wake` (OpenClaw's own route
+   * answers first), so the proxy renames `/hooks/wake` onto this path, and the token stays
+   * the env reference we can re-assert after `openclaw doctor` rotates it. Static keys
+   * need no `allowRequestSessionKey`, which stays pinned off below.
    */
-  function hubWakeMapping(config) {
-    const mapping = {
+  function hubWakeMapping() {
+    return {
       id: HUB_WAKE_MAPPING_ID,
       match: { path: HUB_WAKE_MAPPING_PATH },
       action: "wake",
       wakeMode: "now",
       textTemplate: "{{text}}",
     };
-    const heartbeat = config.agents?.defaults?.heartbeat;
-    if (isPlainObject(heartbeat) && heartbeat.isolatedSession === false) return mapping;
-    const mainKey =
-      isPlainObject(config.session) && typeof config.session.mainKey === "string" && config.session.mainKey.trim()
-        ? config.session.mainKey.trim()
-        : "main";
-    return { ...mapping, sessionKey: `${mainKey}:heartbeat` };
   }
 
   /** Puts our mapping first in `hooks.mappings`, leaving any other mapping as it is. */
-  function ensureHubWakeMapping(hooks, config) {
-    const desired = hubWakeMapping(config);
+  function ensureHubWakeMapping(hooks) {
+    const desired = hubWakeMapping();
     const mappings = Array.isArray(hooks.mappings) ? hooks.mappings : [];
     const others = mappings.filter((m) => !(isPlainObject(m) && m.id === HUB_WAKE_MAPPING_ID));
     const next = [desired, ...others];
@@ -1618,13 +1605,9 @@ function createConfigReconciler({
    * things fed it, and each has a switch in OpenClaw's own config (all four keys are in
    * OpenClaw's strict schema, dist/zod-schema-*.js):
    *
-   * - `agents.defaults.heartbeat.isolatedSession: true`. Heartbeats default to running
-   *   IN the main session, so every poll — and the tool output from whatever it chose
-   *   to check — piled up in the user's chat history for days. Isolated, each heartbeat
-   *   runs in a fresh `<main key>:heartbeat` session (heartbeat-runner: the
-   *   `useIsolatedSession` branch). Delivery still routes through the main session. A
-   *   heartbeat run there reads only the wake events queued on its own session, so the
-   *   Hub's wake goes through a mapping that queues it there (hubWakeMapping).
+   * - `agents.defaults.heartbeat` is removed when present. OpenClaw 2026.12 dropped it
+   *   from the strict schema (proactive checks are automations). Leaving the key
+   *   quarantines the whole file, which drops the model catalog written in the same pass.
    *
    * - `agents.defaults.compaction.midTurnPrecheck.enabled: true`. The overflow came
    *   mid-turn: a ~4k-token search result was appended and the next model call went out
@@ -1658,12 +1641,11 @@ function createConfigReconciler({
   function ensureContextBudgetDefaults(config, env = {}) {
     let changed = false;
 
-    const heartbeat = ensureRecordPathTracked(config, ["agents", "defaults", "heartbeat"]);
-    changed = heartbeat.replaced || changed;
-    if (heartbeat.node.isolatedSession === undefined) {
-      heartbeat.node.isolatedSession = true;
+    const defaults = config.agents && isPlainObject(config.agents.defaults) ? config.agents.defaults : null;
+    if (defaults && Object.prototype.hasOwnProperty.call(defaults, "heartbeat")) {
+      delete defaults.heartbeat;
       changed = true;
-      log.log("Patched config: heartbeats run in an isolated session");
+      log.log("Patched config: removed agents.defaults.heartbeat (no longer in the OpenClaw schema)");
     }
 
     const compaction = ensureRecordPathTracked(config, ["agents", "defaults", "compaction"]);
