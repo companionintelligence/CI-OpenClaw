@@ -377,13 +377,33 @@ function sameModelId(a, b) {
  * rather than read from the environment so this stays pure and the clamping below is
  * directly testable — it is the single most regression-prone computation we own.
  */
+const CONTEXT_TIER_LENGTHS = Object.freeze({
+  "64k": 65536,
+  "128k": 131072,
+  "256k": 262144,
+  "512k": 524288,
+  "1m": 1048576,
+});
+
+function parseContextTierModelId(modelId) {
+  if (typeof modelId !== "string") return null;
+  const match = /^(.*)@ctx-(64k|128k|256k|512k|1m)$/.exec(modelId);
+  if (!match || !match[1]) return null;
+  return { baseModelId: match[1], contextLength: CONTEXT_TIER_LENGTHS[match[2]] };
+}
+
 function buildOllamaModelEntry(modelId, displayName, capabilities, numCtx) {
   const hubNumCtx = numCtx || undefined;
-  // Never request more context than the model supports: numCtx is computed for
-  // the Hub's default chat model and may exceed a smaller model's window. When
-  // the per-model limit is unknown, stay conservative at the historical 32000
-  // default rather than the possibly-larger numCtx.
-  const effCtx = hubNumCtx
+  // A tier alias is only listed by the Hub pool when a serving node supports it;
+  // its suffix is the explicit requested window and must override the conservative
+  // default handout. Untiered models keep the per-model capability clamp below.
+  const tier = parseContextTierModelId(modelId);
+  // Never request more context than an untiered model supports: numCtx is computed
+  // for the Hub's default chat model and may exceed a smaller model's window. When
+  // the per-model limit is unknown, stay conservative at the historical 32000.
+  const effCtx = tier
+    ? tier.contextLength
+    : hubNumCtx
     ? Math.min(hubNumCtx, capabilities?.contextLimit ?? 32000)
     : undefined;
   // Without an explicit num_ctx, advertise the historical 32000 default but never
@@ -2034,7 +2054,13 @@ function createConfigReconciler({
         return false;
       }
       seen.add(id);
-      const capabilities = await fetchOllamaModelCapabilities(ollamaBaseUrl, id);
+      // Context aliases name the base engine model plus a pool routing tier. Query
+      // capabilities for the engine id so an alias still inherits tool/vision flags.
+      const tier = parseContextTierModelId(id);
+      const capabilities = await fetchOllamaModelCapabilities(
+        ollamaBaseUrl,
+        tier?.baseModelId ?? id,
+      );
       models.push(buildOllamaModelEntry(id, name || id, capabilities, numCtx));
       toolSupportById[id] = toolSupport(capabilities);
       return true;
