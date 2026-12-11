@@ -1298,6 +1298,41 @@ describe("discoverOllamaModels", () => {
     });
   });
 
+  test("honors explicit context-tier aliases and inherits capabilities from the base model", async () => {
+    const base = "qwen4:35b-a3b";
+    const tiers = [
+      ["64k", 65536],
+      ["128k", 131072],
+      ["256k", 262144],
+      ["512k", 524288],
+      ["1m", 1048576],
+    ];
+    const spec = { capabilities: ["tools", "thinking"], contextLength: 1048576 };
+    const catalog = Object.fromEntries([
+      [base, spec],
+      ...tiers.map(([tier]) => [`${base}@ctx-${tier}`, spec]),
+    ]);
+    await withOllama(catalog, async (baseUrl, requests) => {
+      dataDir = makeDataDir({ env: { CI_LLM_NUM_CTX: "65536" } });
+      const { cfg } = makeReconciler(dataDir);
+      const { models } = await cfg.discoverOllamaModels(baseUrl, base);
+      for (const [tier, context] of tiers) {
+        const id = `${base}@ctx-${tier}`;
+        const model = models.find((entry) => entry.id === id);
+        assert.ok(model, `${id} should be in the model picker`);
+        assert.strictEqual(model.contextWindow, context);
+        assert.deepStrictEqual(model.params, { num_ctx: context });
+        assert.strictEqual(model.compat.supportsTools, true);
+        assert.strictEqual(model.reasoning, true);
+        assert.ok(
+          requests.some((request) => request.url === "/api/show" && request.body.name === base),
+          "capabilities are read from the base engine model, not the suffixed alias",
+        );
+      }
+      assert.strictEqual(models.find((entry) => entry.id === base).contextWindow, 65536);
+    });
+  });
+
   test("prepends an 'auto' alias for DEFAULT_MODEL and inherits its capabilities", async () => {
     await withOllama(CATALOG, async (baseUrl) => {
       dataDir = makeDataDir();
