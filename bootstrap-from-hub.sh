@@ -26,6 +26,7 @@
 #   HUB_APP_SLUG            App slug           (default: openclaw)
 #   OPENCLAW_DATA_DIR       Data dir           (default: /data/.openclaw)
 #   HUB_BOOTSTRAP_TIMEOUT   Whole seconds to wait for each handout request (default: 20)
+#   HUB_BOOTSTRAP_FORBIDDEN_RETRY_DELAY  Seconds between tries after a 403 (default: 1)
 #   BOOTSTRAP_FIXTURE_FILE          For tests: read body from this file
 #   BOOTSTRAP_FIXTURE_MANAGED_KEYS  For tests: comma-sep list overriding header parse
 #
@@ -49,8 +50,18 @@ log() {
   echo "[hub-bootstrap] $*"
 }
 
+# How many more times to ask after the Hub answers 403.
+FORBIDDEN_RETRIES=3
+
 # Fetch body + capture the X-Hub-Managed-Keys header value into MANAGED_KEYS.
 # Globals: body, MANAGED_KEYS
+#
+# The Hub hands this out only to an address that Docker lists as a running container
+# of this app, and answers 403 to anyone else. This script runs within the first few
+# hundred milliseconds of the container, and Docker's container list can take closer
+# to a second to show a container that has just started, so the first request is
+# sometimes refused as a stranger's. A 403 is therefore asked again a few times, a
+# second apart, before it is taken as the Hub's answer.
 fetch_bootstrap() {
   MANAGED_KEYS=""
   if [ -n "${BOOTSTRAP_FIXTURE_FILE:-}" ]; then
@@ -59,6 +70,23 @@ fetch_bootstrap() {
     MANAGED_KEYS="${BOOTSTRAP_FIXTURE_MANAGED_KEYS:-}"
     return 0
   fi
+  forbidden_tries=0
+  while :; do
+    HUB_STATUS=""
+    fetch_rc=0
+    fetch_once || fetch_rc=$?
+    if [ "${fetch_rc}" -ne 22 ] || [ "${HUB_STATUS}" != "403" ] || [ "${forbidden_tries}" -ge "${FORBIDDEN_RETRIES}" ]; then
+      return "${fetch_rc}"
+    fi
+    forbidden_tries=$((forbidden_tries + 1))
+    log "Hub does not list this container as running yet (403); asking again (${forbidden_tries}/${FORBIDDEN_RETRIES})"
+    sleep "${HUB_BOOTSTRAP_FORBIDDEN_RETRY_DELAY:-1}"
+  done
+}
+
+# One handout request. Globals: body, MANAGED_KEYS, HUB_STATUS (the HTTP status of an
+# error answer, empty otherwise).
+fetch_once() {
   url="${CI_HUB_URL}/api/inference/apps/${HUB_APP_SLUG}/bootstrap.env"
   headers_tmp="$(mktemp)"
   # The Hub's handout can take 10 s or more: it probes Ollama addresses that may not
@@ -75,8 +103,8 @@ fetch_bootstrap() {
   body="$(curl --silent --show-error --fail --connect-timeout 5 --max-time "${max_time}" --retry 1 --retry-delay 2 -D "${headers_tmp}" "${url}")" || rc=$?
   if [ "${rc}" -ne 0 ]; then
     if [ "${rc}" -eq 22 ]; then
-      status="$(awk '/^HTTP\// { code = $2; sub(/\r$/, "", code) } END { print code }' "${headers_tmp}")"
-      case "${status}" in
+      HUB_STATUS="$(awk '/^HTTP\// { code = $2; sub(/\r$/, "", code) } END { print code }' "${headers_tmp}")"
+      case "${HUB_STATUS}" in
         5??|408|429) rc=75 ;;
       esac
     fi
