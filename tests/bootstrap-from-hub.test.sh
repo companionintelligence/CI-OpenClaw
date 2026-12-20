@@ -333,6 +333,52 @@ s.serve_forever()
   done
 fi
 
+if command -v python3 >/dev/null 2>&1 && command -v curl >/dev/null 2>&1; then
+  # The Hub answers 403 until Docker lists the container that is asking, which can be
+  # a moment after the container's own first request.
+  echo "test: a 403 is asked again, so a container the Hub does not list yet still gets its handout"
+  for pair in "2 applied" "9 refused"; do
+    refusals="${pair% *}"
+    want="${pair#* }"
+    data_dir="$(setup_data)"
+    port_file="$(mktemp)"
+    count_file="$(mktemp)"
+    python3 -c '
+import http.server, sys
+refusals = int(sys.argv[2]); seen = 0
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        global seen
+        seen += 1
+        open(sys.argv[3], "w").write(str(seen))
+        if seen <= refusals:
+            self.send_response(403); self.send_header("Content-Length", "0"); self.end_headers()
+            return
+        body = b"DEFAULT_MODEL=from-the-hub\n"
+        self.send_response(200)
+        self.send_header("X-Hub-Managed-Keys", "DEFAULT_MODEL")
+        self.send_header("Content-Length", str(len(body))); self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a): pass
+s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+open(sys.argv[1], "w").write(str(s.server_address[1]))
+s.serve_forever()
+' "${port_file}" "${refusals}" "${count_file}" &
+    hub_pid=$!
+    for _ in $(seq 50); do [[ -s "${port_file}" ]] && break; sleep 0.1; done
+    HUB_BOOTSTRAP_FORBIDDEN_RETRY_DELAY=0 OPENCLAW_DATA_DIR="${data_dir}" CI_HUB_URL="http://127.0.0.1:$(cat "${port_file}")" "${SCRIPT}" >/dev/null 2>&1 || true
+    if [[ "${want}" == "applied" ]]; then
+      assert_contains "handout applied after ${refusals} refusals" "DEFAULT_MODEL=from-the-hub" "${data_dir}/.env"
+      assert_eq "asked once per refusal, then once more" "$((refusals + 1))" "$(cat "${count_file}")"
+    else
+      assert_eq "gives up after 1 + 3 tries when the Hub keeps refusing" "4" "$(cat "${count_file}")"
+      assert_file "a lasting 403 is an answer, not pending" absent "${data_dir}/.hub-handout-pending"
+    fi
+    kill "${hub_pid}" 2>/dev/null || true
+    rm -rf "${data_dir}" "${port_file}" "${count_file}"
+  done
+fi
+
 echo "test: a write that fails leaves the pending file so the next try can apply it"
 if [[ "$(id -u)" != "0" ]]; then
   data_dir="$(setup_data)"
