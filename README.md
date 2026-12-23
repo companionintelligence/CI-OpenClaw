@@ -326,7 +326,7 @@ calls only `/write` and does not fall back to `/note`, which no longer exists.
 ### Unit tests
 
 Everything runs with no install step — the suites are dependency-free and use Node's
-built-in test runner (Node 22).
+built-in test runner (Node 26).
 
 ```bash
 npm test            # everything below

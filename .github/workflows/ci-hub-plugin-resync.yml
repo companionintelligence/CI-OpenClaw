@@ -146,7 +146,7 @@ jobs:
       - uses: actions/setup-node@v4
         if: steps.gate.outputs.proceed == 'true'
         with:
-          node-version: "22"
+          node-version: "26"
 
       - name: Install the plugin's build dependency (esbuild)
         if: steps.gate.outputs.proceed == 'true'

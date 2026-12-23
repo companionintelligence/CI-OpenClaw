@@ -83,12 +83,12 @@ env:
   # -g` and never reached the schema check at all — the gate was red for an
   # install failure, not for schema drift.
   #
-  # Node 24 satisfies both the pinned range and the current one, so a single
+  # Node 26 satisfies both the pinned range and the current one, so a single
   # value covers both matrix channels. Keep it inside the intersection of the
   # pinned and latest `engines.node` when either moves:
   #   npm view "openclaw@$(scripts/openclaw-pin.sh)" engines.node
   #   npm view openclaw@latest engines.node
-  OPENCLAW_NODE_VERSION: "24"
+  OPENCLAW_NODE_VERSION: "26"
 
 concurrency:
   # Keyed on the workflow name as well as the ref. When docker-publish.yml calls this
@@ -114,7 +114,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "26"
 
       # Deliberately NO `npm ci`. The suites are dependency-free by design, and
       # config-reconcile.cjs must never pull node-pty/ws — server.cjs requires those by
@@ -347,7 +347,7 @@ jobs:
       - uses: actions/setup-node@v4
         if: steps.scope.outputs.run == 'true'
         with:
-          node-version: "22"
+          node-version: "26"
 
       - name: Install the plugin's build dependency (esbuild)
         if: steps.scope.outputs.run == 'true'
