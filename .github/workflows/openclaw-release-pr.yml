@@ -117,6 +117,7 @@ jobs:
             TAG="$(scripts/next-release-tag.sh)"   # resolve once: it allocates the next free tag
             git tag "$TAG" origin/master
             git push origin "$TAG"
+            gh workflow run docker-publish.yml --repo companionintelligence/CI-OpenClaw --ref master -f tag="$TAG"
             ```
           labels: |
             ci-openclaw-update
