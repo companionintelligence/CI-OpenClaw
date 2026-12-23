@@ -32,8 +32,7 @@ name: Publish memory plugin to npm
 #
 # A new setting expires unless a publish succeeds within 2 days of creating it, so
 # create it right before the dispatch (delete and recreate it if it lapses). It needs
-# npm CLI >= 11.5.1 — newer than the npm that ships with Node 22, hence the explicit
-# upgrade step — and a GitHub-hosted runner. Provenance is generated automatically,
+# npm CLI >= 11.5.1, which the npm step below makes sure of, and a GitHub-hosted runner. Provenance is generated automatically,
 # because both this repository and the package are public.
 #
 # Dispatch with `--ref <the release tag>` (a tag cut after this workflow was merged
@@ -121,11 +120,11 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "26"
           registry-url: "https://registry.npmjs.org"
 
       - name: Use an npm CLI that supports trusted publishing
-        # Trusted publishing needs npm >= 11.5.1; Node 22 ships an older one.
+        # Trusted publishing needs npm >= 11.5.1.
         run: npm install -g npm@^11.5.1 && npm --version
 
       - name: Resolve the release tag and npm version

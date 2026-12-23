@@ -2,8 +2,8 @@
 # Self-hosted personal AI assistant with web-based setup
 
 # OpenClaw 2026.9.3 and later require Node >=24.16.0 <25 (or >=26.1.0).
-# node:24-trixie-slim was v24.23.0 when this pin moved to 2026.12.6.
-FROM node:24-trixie-slim
+# node:26-trixie-slim was v26.15.1 when this base moved to Node 26.
+FROM node:26-trixie-slim
 
 # Install global deps.
 #
@@ -46,8 +46,8 @@ RUN mkdir -p /data && chown node:node /data
 # declares `engines.node` and its preinstall script hard-errors on an unsupported
 # Node, so a pin the base cannot run fails this RUN outright. Check before bumping:
 #   npm view openclaw@<new-version> engines.node
-# 2026.12.6 requires >=24.16.0 <25 || >=26.1.0, which node:24-trixie-slim satisfies.
-# Node 24's npm blocks dependency install scripts until named in --allow-scripts.
+# 2026.12.6 requires >=24.16.0 <25 || >=26.1.0, which node:26-trixie-slim satisfies.
+# npm 11 blocks dependency install scripts until named in --allow-scripts.
 # OpenClaw's own postinstall prunes the bundled plugin tree; esbuild's builds
 # its binary. Without this list the image ships a CLI whose native pieces and
 # bundled plugins never finished installing.
