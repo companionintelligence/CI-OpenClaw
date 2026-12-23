@@ -57,53 +57,46 @@ concurrency:
   group: docker-publish-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
-jobs:
-  # Gate the publish on the full suite — unit, bootstrap shell, the openclaw schema gate, and
-  # the ci-hub plugin bundle integrity check — so a red suite cannot ship an image. This runs
-  # the SAME workflow that gates PRs rather than a copy of its steps, so the two can never drift
-  # apart.
-  #
-  # Both jobs resolve the same ref: the tag being published. Tested tree, built tree, and tagged
-  # commit are therefore the same commit by construction. (This previously went through a
-  # `workflow_run` hop and passed `workflow_run.head_sha`, which is the PR head-branch tip, not
-  # the merge commit — so it tested a pre-merge tree. That is why the 2026.7.1 publish failed on
-  # a file that existed on master but not on the branch, leaving a tag with no image.)
-  #
-  # Pass ONLY CI_HUB_READ_TOKEN down (not `secrets: inherit`) so ci.yml's plugin-integrity job can
-  # read the private CI-Hub during the publish gate, while every other repo secret stays out of the
-  # called workflow's scope. A called workflow gets no secrets otherwise.
-  test:
-    name: Tests
-    uses: ./.github/workflows/ci.yml
-    permissions:
-      contents: read
-    secrets:
-      CI_HUB_READ_TOKEN: ${{ secrets.CI_HUB_READ_TOKEN }}
-    with:
-      # refs/tags/... rather than a bare name, matching npm-publish.yml: actions/checkout
-      # resolves a bare ref as a branch before it tries a tag, so a branch shadowing a
-      # tag would be tested and published while the rev-parse guard in the build job
-      # still confirmed the tag exists.
-      ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+# Read-only unless a job asks for more. Only `publish` does.
+permissions:
+  contents: read
 
-  build:
-    needs: test
-    name: Build and push to GitHub Container Registry
-    runs-on: ubuntu-24.04
-    timeout-minutes: 180
-    permissions:
-      contents: write
-      packages: write
+# plan ──┬─ test ─────────────────────┬─ publish
+#        └─ build (amd64, arm64) ─────┘
+#
+# The build runs beside the tests, so a release waits for the slower of the two and
+# not for both in turn. That is safe because nothing can reach the registry before
+# the tests pass: the build job's token cannot write packages, so it hands its image
+# over as a workflow artifact, and `publish`, the only job that can write, needs
+# both the tests and the two builds. tests/docker-publish-workflow.test.mjs holds
+# this file to that.
+jobs:
+  # Everything the later jobs have to agree on, worked out once.
+  plan:
+    name: Resolve the release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      revision: ${{ steps.resolve.outputs.revision }}
+      openclaw_version: ${{ steps.resolve.outputs.openclaw_version }}
+      dry_run: ${{ steps.resolve.outputs.dry_run }}
+      image: ${{ steps.image.outputs.image }}
     steps:
       - name: Checkout the tag being published
         uses: actions/checkout@v6
         with:
-          # refs/tags/... rather than a bare name — see the note on the test job.
+          # refs/tags/... rather than a bare name, matching npm-publish.yml: actions/checkout
+          # resolves a bare ref as a branch before it tries a tag, so a branch shadowing a
+          # tag would be tested and published while the rev-parse guard below still
+          # confirmed the tag exists.
           ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
           fetch-depth: 0
           fetch-tags: true
+          persist-credentials: false
 
-      - name: Resolve TAG and the openclaw pin
+      - name: Resolve the tag, its commit and the openclaw pin
+        id: resolve
         shell: bash
         # INPUT_TAG comes through env rather than a ${{ }} interpolation: the
         # dispatch input is user-supplied, and interpolating it into the script
@@ -114,16 +107,14 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Resolved here rather than as `${{ !inputs.dry_run }}` on the build
-          # step. The inputs context is only defined for workflow_dispatch and
-          # workflow_call, and getting this wrong on a tag push would produce a
-          # green release that silently published nothing. Only an explicit
-          # dry-run request suppresses the push; everything else publishes.
+          # Only an explicit dry-run request suppresses the push; everything else
+          # publishes. `publish` tests for dry_run being 'true', so a missing value
+          # cannot produce a green release that silently published nothing.
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUT_DRY_RUN}" == "true" ]]; then
-            echo "PUSH_IMAGE=false" >> "$GITHUB_ENV"
+            echo "dry_run=true" >> "$GITHUB_OUTPUT"
             echo "::notice::dry run — building without pushing to GHCR or touching the Release"
           else
-            echo "PUSH_IMAGE=true" >> "$GITHUB_ENV"
+            echo "dry_run=false" >> "$GITHUB_OUTPUT"
           fi
 
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
@@ -133,7 +124,7 @@ jobs:
           else
             tag="${GITHUB_REF_NAME}"
           fi
-          echo "TAG=${tag}" >> "$GITHUB_ENV"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
 
           if [[ -x scripts/openclaw-pin.sh ]]; then
             pin="$(scripts/openclaw-pin.sh)"
@@ -141,20 +132,20 @@ jobs:
             # Compatibility: release tags cut before scripts/openclaw-pin.sh
             # existed can still be rebuilt via workflow_dispatch. This workflow
             # comes from the caller's ref, but the checkout is the old tree.
-            # `|| true` for the same reason as the newest-tag fallback below:
-            # grep exiting 1 on no match trips pipefail and would kill the step
-            # with no explanation. An empty pin is caught right after.
+            # `|| true`: grep exiting 1 on no match trips pipefail and would kill
+            # the step with no explanation. An empty pin is caught right after.
             pin="$(grep -oE 'openclaw@[0-9][^[:space:]]*' Dockerfile | head -n1 | cut -d'@' -f2 || true)"
           fi
           [[ -n "${pin}" ]] || { echo "::error::could not read the openclaw@ pin from the Dockerfile"; exit 1; }
-          echo "OPENCLAW_VERSION=${pin}" >> "$GITHUB_ENV"
+          echo "openclaw_version=${pin}" >> "$GITHUB_OUTPUT"
 
           # Not github.sha: on workflow_dispatch that is the ref the run was
           # started from (usually master), not the tag being built, so the
           # image would claim a revision it was not built from.
-          echo "BUILD_REVISION=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Set image name
+        id: image
         shell: bash
         run: |
           set -euo pipefail
@@ -162,59 +153,7 @@ jobs:
           if [[ -z "${image}" ]]; then
             image='ghcr.io/${{ github.repository }}'
           fi
-          echo "IMAGE_NAME=${image,,}" >> "$GITHUB_ENV"
-
-      # :latest tracks the newest release only. Without this, a workflow_dispatch
-      # republish of an older tag silently repoints :latest at it.
-      - name: Compose image refs
-        id: refs
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          if [[ -x scripts/newest-release-tag.sh ]]; then
-            newest="$(scripts/newest-release-tag.sh)"
-          else
-            # Compatibility: release tags cut before scripts/newest-release-tag.sh
-            # existed can still be rebuilt via workflow_dispatch. This workflow
-            # comes from the caller's ref, but the checkout is the old tree.
-            newest="$(git tag --list --sort=-v:refname \
-                      | grep -E '^[0-9]{4}\.[1-9][0-9]?\.[1-9][0-9]?(\.[0-9]+)?$' | head -n1 || true)"
-          fi
-
-          {
-            echo 'tags<<EOF'
-            echo "${IMAGE_NAME}:${TAG}"
-            if [[ -n "${newest}" && "${TAG}" == "${newest}" ]]; then
-              echo "${IMAGE_NAME}:latest"
-            fi
-            echo EOF
-          } >> "$GITHUB_OUTPUT"
-
-          if [[ -z "${newest}" ]]; then
-            # Reachable: the push glob is coarser than the release-tag regex in
-            # scripts/newest-release-tag.sh — a glob is not a regex, so `1-scratch.0.0`
-            # and the zero-padded `2026.08.01` both clear it. Publish the tag, but never
-            # let a non-release claim :latest.
-            echo "::notice::no tag matching YYYY.M.D[.N] exists — publishing ${TAG} without :latest"
-          elif [[ "${TAG}" == "${newest}" ]]; then
-            echo "${TAG} is the newest release tag — :latest will point at it"
-          else
-            echo "::notice::${TAG} is not the newest release tag (newest: ${newest}) — leaving :latest alone"
-          fi
-
-      - name: Login to GitHub Container Registry
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.repository_owner }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+          echo "image=${image,,}" >> "$GITHUB_OUTPUT"
 
       # Advisory only — a missing secret must never fail the publish. Without it
       # the build arg below expands to empty, the Dockerfile ARG default wins,
@@ -227,16 +166,83 @@ jobs:
           if [ -z "${SENTRY_DSN}" ]; then
             echo "::notice::SENTRY_DSN secret is not set — publishing an image with no DSN compiled in. Error reporting stays inert (disabledReason: no-dsn)."
           else
-            echo "SENTRY_DSN is set — baking it into ${IMAGE_NAME}:${TAG}."
+            echo "SENTRY_DSN is set — baking it into the image."
           fi
 
-      - name: Build and push multi-arch image
+  # Gate the publish on the full suite — unit, bootstrap shell, the openclaw schema gate, and
+  # the ci-hub plugin bundle integrity check — so a red suite cannot ship an image. This runs
+  # the SAME workflow that gates PRs rather than a copy of its steps, so the two can never drift
+  # apart.
+  #
+  # The tests and both builds check out the one commit `plan` resolved from the tag, so the
+  # tested tree, the built tree and the tagged commit are the same even if the tag is moved
+  # while the run is going. (This previously went through a `workflow_run` hop and passed
+  # `workflow_run.head_sha`, which is the PR head-branch tip, not the merge commit — so it
+  # tested a pre-merge tree. That is why the 2026.7.1 publish failed on a file that existed on
+  # master but not on the branch, leaving a tag with no image.)
+  #
+  # Pass ONLY CI_HUB_READ_TOKEN down (not `secrets: inherit`) so ci.yml's plugin-integrity job can
+  # read the private CI-Hub during the publish gate, while every other repo secret stays out of the
+  # called workflow's scope. A called workflow gets no secrets otherwise.
+  test:
+    needs: plan
+    name: Tests
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+    secrets:
+      CI_HUB_READ_TOKEN: ${{ secrets.CI_HUB_READ_TOKEN }}
+    with:
+      ref: ${{ needs.plan.outputs.revision }}
+
+  # One image per architecture, each on a machine of that architecture. A single job used
+  # to build both, with the arm64 half under QEMU emulation.
+  #
+  # The image leaves this job as an artifact, not as a push. Besides keeping untested images
+  # out of the registry, that avoids pushing from an arm64 runner: in CI-Server, GHCR kept
+  # answering those pushes with "unknown blob", through several slow retries, while the same
+  # push from an x64 runner went through.
+  build:
+    needs: plan
+    name: Build (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      # Read, for the layer cache. Never write: this job runs before the tests pass.
+      packages: read
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout the commit being published
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.plan.outputs.revision }}
+          persist-credentials: false
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build the ${{ matrix.arch }} image
         uses: docker/build-push-action@v7
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
-          push: ${{ env.PUSH_IMAGE == 'true' }}
-          tags: ${{ steps.refs.outputs.tags }}
+          platforms: linux/${{ matrix.arch }}
+          # An OCI layout on disk. `publish` copies it byte for byte, so the digest
+          # built here is the digest that ships.
+          outputs: type=oci,tar=false,dest=${{ runner.temp }}/image
           # telemetry.cjs reads SENTRY_DSN from the container env at start-up,
           # but nothing supplies one to a marketplace install — so until now
           # every published image reported nothing. Baked here and re-exported
@@ -244,29 +250,102 @@ jobs:
           # resolveTelemetrySettings already treats as "no-dsn".
           build-args: |
             SENTRY_DSN=${{ secrets.SENTRY_DSN }}
-            SENTRY_RELEASE=ci-openclaw-server@${{ env.TAG }}
+            SENTRY_RELEASE=ci-openclaw-server@${{ needs.plan.outputs.tag }}
           # The bundled openclaw version rides along as a label rather than in
           # the tag name, so a running container is self-describing without
           # overloading the release-tag namespace.
           labels: |
-            org.opencontainers.image.version=${{ env.TAG }}
-            org.opencontainers.image.revision=${{ env.BUILD_REVISION }}
-            io.companionintelligence.openclaw.version=${{ env.OPENCLAW_VERSION }}
+            org.opencontainers.image.version=${{ needs.plan.outputs.tag }}
+            org.opencontainers.image.revision=${{ needs.plan.outputs.revision }}
+            io.companionintelligence.openclaw.version=${{ needs.plan.outputs.openclaw_version }}
           provenance: false
-          # Registry cache, not type=gha. Actions cache entries are ref-scoped —
-          # a run restores only from its own ref plus the default branch — and
-          # this workflow only ever runs on refs/tags/*, so the cache written by
-          # one release tag is unreadable by the next. Every build would miss
-          # while mode=max wrote multi-GB entries into the repo's shared 10GB
-          # Actions cache quota, evicting the actions/cache entry ci.yml depends
-          # on. A registry cache has no ref scoping, so releases actually reuse
-          # each other's layers. The GHCR login above covers both directions.
-          cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:buildcache
-          # Read-only on a dry run: a dry run must not write to the registry.
-          cache-to: ${{ env.PUSH_IMAGE == 'true' && format('type=registry,ref={0}:buildcache,mode=max', env.IMAGE_NAME) || '' }}
+          # The last published image of this architecture is the cache: `inline` stores
+          # the cache records in the image's own config, so this job needs no write
+          # access to save them. It covers every layer only because the Dockerfile has a
+          # single stage. If it grows a second one, that stage is rebuilt every time.
+          #
+          # Not type=gha: at about 2 GB per architecture it would push ci.yml's
+          # actions/cache entry out of the repo's shared 10GB quota.
+          cache-from: type=registry,ref=${{ needs.plan.outputs.image }}:buildcache-${{ matrix.arch }}
+          cache-to: type=inline
+
+      # Dry runs upload too, so they exercise everything up to the push.
+      - name: Hand the ${{ matrix.arch }} image over
+        uses: actions/upload-artifact@v7
+        with:
+          name: image-${{ matrix.arch }}
+          path: ${{ runner.temp }}/image
+          # The layers are already gzipped; a second pass only costs time.
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+          # A re-run uploads under the same name, which is refused otherwise.
+          overwrite: true
+
+  # The only job that can write to the registry. It runs nothing from the images and
+  # installs nothing: it copies the two of them up and points the tags at the pair.
+  publish:
+    needs: [plan, test, build]
+    if: needs.plan.outputs.dry_run != 'true'
+    name: Publish to GitHub Container Registry
+    # x64 on purpose, for the arm64 image too — see the note on `build`.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      packages: write
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      IMAGE_NAME: ${{ needs.plan.outputs.image }}
+    steps:
+      # The commit this workflow file came from, not the tag being published: only the
+      # release scripts are needed, and an old tag being republished may not have them.
+      # Every tag is fetched, for the :latest decision.
+      - name: Checkout the release scripts
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      # :latest tracks the newest release only. Without this, a workflow_dispatch
+      # republish of an older tag silently repoints :latest at it. Decided here, after the
+      # build, so a release tagged in the meantime is taken into account.
+      - name: Decide whether this tag moves :latest
+        shell: bash
+        run: |
+          set -euo pipefail
+          newest="$(scripts/newest-release-tag.sh)"
+          latest=false
+          if [[ -z "${newest}" ]]; then
+            # Reachable: any existing tag can be dispatched, release-shaped or not.
+            # Publish it, but never let a non-release claim :latest.
+            echo "::notice::no tag matching YYYY.M.D[.N] exists — publishing ${TAG} without :latest"
+          elif [[ "${TAG}" == "${newest}" ]]; then
+            latest=true
+            echo "${TAG} is the newest release tag — :latest will point at it"
+          else
+            echo "::notice::${TAG} is not the newest release tag (newest: ${newest}) — leaving :latest alone"
+          fi
+          echo "PUSH_LATEST=${latest}" >> "$GITHUB_ENV"
+
+      - name: Download both images
+        uses: actions/download-artifact@v8
+        with:
+          pattern: image-*
+          path: ${{ runner.temp }}/images
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push both images and point the tags at them
+        run: scripts/publish-image.sh "${RUNNER_TEMP}/images"
 
       - name: Create or update GitHub Release
-        if: env.PUSH_IMAGE == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.TAG }}
@@ -277,6 +356,6 @@ jobs:
           # "Bundled OpenClaw" line on the release every time. Replacing the body
           # keeps a republish idempotent.
           body: |
-            Bundled OpenClaw: `${{ env.OPENCLAW_VERSION }}`
+            Bundled OpenClaw: `${{ needs.plan.outputs.openclaw_version }}`
           draft: false
           prerelease: false

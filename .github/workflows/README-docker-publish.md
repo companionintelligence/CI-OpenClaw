@@ -11,7 +11,7 @@ Releases are cut by hand — merging to `master` publishes nothing. Tags are dat
 **un-prefixed**: `YYYY.M.D` (e.g. `2026.6.20`), with `YYYY.M.D.N` for a second release on the
 same day.
 
-1. **Tag the release** from an up-to-date `master` — the tag push triggers the build.
+1. **Tag the release** from an up-to-date `master`. Pushing the tag starts nothing by itself.
    `scripts/next-release-tag.sh` prints the next free tag for today, so you never have to
    check which suffixes are taken:
    ```bash
@@ -20,10 +20,12 @@ same day.
    git tag "$TAG" origin/master    # tag the commit you want to ship
    git push origin "$TAG"
    ```
-   Or trigger it manually: `Actions` → `Docker Build and Push` → `Run workflow`, with
-   the `tag` input (e.g. `2026.6.20`). The tag must already exist.
-2. **Watch the build** in `Actions` → `Docker Build and Push` for the tag. It runs the full
-   test suite, builds multi-arch (`amd64`/`arm64`), pushes
+2. **Start the build** by hand: `Actions` → `Docker Build and Push` → `Run workflow` on
+   `master`, with the tag in the `tag` input. Or:
+   ```bash
+   gh workflow run docker-publish.yml --repo companionintelligence/CI-OpenClaw --ref master -f tag="$TAG"
+   ```
+   It runs the full test suite while it builds the `amd64` and `arm64` images, then pushes
    `ghcr.io/companionintelligence/ci-openclaw:<TAG>` (plus `:latest` if `<TAG>` is the newest
    release tag), and publishes a GitHub Release. Wait for it to go green before step 3 (the
    marketplace must not point at an image that does not exist yet).
@@ -61,16 +63,27 @@ gate. Do not re-inline the grep: the pattern it replaced stopped at a hyphen, so
 
 ## What The Workflow Does
 
-The workflow runs when:
-- a release tag is pushed — the glob is `[0-9]*.[0-9]*.[0-9]*`, so a tag needs at least
-  three dot-separated segments starting with a digit. `2026.8.1` and `2026.8.1.2` match;
-  `2026.8` and `test-publish-1` do not, and produce no run at all — no red X, no
-  notification. If nothing appears in Actions after a tag push, check the tag shape first.
-- manually via `workflow_dispatch` (requires a `tag` input naming an existing tag; optional
-  `dry_run` builds without pushing)
+The workflow runs only when someone starts it (`workflow_dispatch`). It takes a `tag` input
+naming an existing tag, and an optional `dry_run` that builds without pushing. The tag-push
+trigger was removed; it is kept in a comment at the top of the workflow file.
 
-It runs `ci.yml` as a gate, then builds multi-arch images (`linux/amd64`, `linux/arm64`) and
-pushes:
+| Job | What it does | Registry access |
+| --- | --- | --- |
+| `plan` | Resolves the tag to a commit, and reads the openclaw pin | none |
+| `test` | Runs `ci.yml` on that commit | none |
+| `build` | Builds that commit twice, side by side: `amd64` on an x64 runner, `arm64` on an ARM one | read |
+| `publish` | Pushes both images, then points the tags at them | write |
+
+`test` and `build` run at the same time. Nothing reaches the registry before the tests pass:
+`build` cannot write to it and leaves its images as workflow artifacts (kept for a day), and
+`publish` waits for the tests and both builds. This repository is public, so anyone signed in
+to GitHub can download those artifacts, including the images of a run whose tests failed.
+
+`publish` runs on an x64 machine for both images. Pushing to GHCR from an ARM runner kept
+failing with "unknown blob" in CI-Server.
+
+`scripts/publish-image.sh` does the pushing. It writes the tags last, from the two images'
+digests, and then checks them:
 - `${IMAGE_NAME}:${TAG}`
 - `${IMAGE_NAME}:latest` — **only** when `${TAG}` is the newest release tag, so republishing
   an older tag cannot regress `latest`
@@ -78,18 +91,19 @@ pushes:
 It also creates or updates a published GitHub Release for `${TAG}`, and labels the image with
 the bundled openclaw version (`io.companionintelligence.openclaw.version`).
 
-Both the test gate and the build check out **the tag itself**, so the tested tree, the built
-tree, and the tagged commit are always the same commit.
+The tests and both builds check out the one commit `plan` found behind the tag, so the tested
+tree, the built tree, and the tagged commit are always the same.
 
 The `:latest` rule lives in `scripts/newest-release-tag.sh` rather than inline in the
 workflow, so it is covered by `npm test`. It accepts exactly the shape
 `scripts/next-release-tag.sh` allocates and prints nothing when no release tag exists — a tag
 that does not match publishes its own tag and leaves `:latest` alone.
 
-Layers are cached in the registry (`<IMAGE_NAME>:buildcache`), not in the Actions cache.
-Actions cache entries are scoped to the ref that wrote them, and this workflow only ever runs
-on `refs/tags/*`, so a GHA cache could never be read by the next release while still consuming
-the repo's shared 10&nbsp;GB quota.
+Each build reuses layers from the last published image of its architecture, tagged
+`<IMAGE_NAME>:buildcache-amd64` and `<IMAGE_NAME>:buildcache-arm64`. Those tags move on every
+publish and are not releases; do not install from them. This covers every layer only while the
+`Dockerfile` has a single stage. The Actions cache is not used: at about 2&nbsp;GB per
+architecture, the layers would crowd out everything else in the repo's shared 10&nbsp;GB quota.
 
 ## Required GitHub Settings
 
@@ -100,7 +114,7 @@ In GitHub repository settings:
 - Ensure actions are enabled.
 - Under workflow permissions, allow write access to packages.
 
-The workflow itself already requests:
+The workflow itself already requests these, for the `publish` job only:
 - `contents: write`
 - `packages: write`
 
@@ -124,17 +138,16 @@ PR-time CI (PRs opened with `GITHUB_TOKEN` do not trigger workflows).
 
 ## Quick Verification
 
-Use a dry run against an existing tag — it exercises the full path (test gate, tag
-resolution, the `:latest` decision, multi-arch build) without writing to the registry or
-touching a Release:
+Use a dry run against an existing tag — it exercises the test gate, tag resolution,
+both builds and the handover of the images, without writing to the registry or touching a
+Release. It skips the `publish` job, so it does not cover the push or the `:latest` decision;
+`tests/publish-image.test.sh` and `tests/newest-release-tag.test.sh` do.
 
 1. `Actions` -> `Docker Build and Push` -> `Run workflow`
 2. `tag`: an existing older release (e.g. `2026.7.13`); `dry_run`: checked
-3. Expect in the log: `TAG=2026.7.13`, a notice that it is not the newest tag so `:latest` is
-   left alone, and no push.
+3. Expect: `plan`, `test` and both `build` jobs green, and `publish` skipped.
 
-Do **not** verify by pushing a throwaway tag. That was the old recipe, and under the previous
-`tags: ["*"]` trigger it published a real image and moved `:latest` onto it.
+Do **not** verify by publishing a throwaway tag: it puts a real image in the registry.
 
 ## Notes
 
@@ -142,7 +155,9 @@ Do **not** verify by pushing a throwaway tag. That was the old recipe, and under
 - Known oddity: git tag `2026.7.1` exists but has no image. It was created by the old
   merge-tagger, whose publish run built the pre-merge branch tip and failed. Left in place
   rather than deleted; a date-based tag can never reuse that name.
-- Known limitation: the `:latest` decision reads the tag list at checkout time, and a
-  multi-arch build can take well over an hour. Cutting two releases inside one build window
-  can therefore land them out of order and leave `:latest` on the older of the two. Cut one
-  release at a time, or wait for the run to go green before pushing the next tag.
+- Known limitation: `:latest` is decided at the start of the `publish` job, from the tags that
+  exist then. A release tagged and published while an older one is in that job can be overtaken
+  by it, leaving `:latest` on the older of the two. Wait for one release to go green before
+  starting the next.
+- If `publish` fails, use "Re-run failed jobs" within a day, while the images still exist. After
+  that, start the workflow again.
