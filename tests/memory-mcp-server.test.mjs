@@ -103,6 +103,7 @@ describe("ensureMemoryMcpServer", () => {
   test("exposes every intent except the two the plugin already has", () => {
     for (const name of [
       "knowledge_search",
+      "knowledge_get",
       "media_findPhotos",
       "memory_forget",
       "planning_scheduleTask",
@@ -114,7 +115,7 @@ describe("ensureMemoryMcpServer", () => {
       assert.ok(CI_MEMORY_MCP_TOOLS.includes(name), name);
     }
     for (const name of ["memory_recall", "memory_remember"]) assert.ok(!CI_MEMORY_MCP_TOOLS.includes(name), name);
-    assert.strictEqual(CI_MEMORY_MCP_TOOLS.length, 30);
+    assert.strictEqual(CI_MEMORY_MCP_TOOLS.length, 31);
     assert.strictEqual(new Set(CI_MEMORY_MCP_TOOLS).size, CI_MEMORY_MCP_TOOLS.length, "no duplicates");
   });
 
