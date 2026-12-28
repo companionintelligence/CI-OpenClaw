@@ -670,6 +670,8 @@ test("ci_run_intent tells the model the owner decides on destructive intents", (
     const tool = api._toolFactories["ci_run_intent"]();
     assert.equal(tool.name, "ci_run_intent");
     assert.deepEqual(tool.parameters.required, ["intent"]);
+    // Without it llama.cpp forces `params: {}` once OpenClaw adds `properties: {}`.
+    assert.equal(tool.parameters.properties.params.additionalProperties, true);
     assert.match(tool.description, /memory_forget/);
     assert.match(tool.description, /approval/);
     // "That intent", not "it": one generic tool runs every intent, so "do not call

@@ -1256,8 +1256,14 @@ function createRunIntentTool(api) {
           type: "string",
           description: "The intent's tool name from ci_list_intents (e.g. memory_forget) or its dotted id (memory.forget).",
         },
+        // additionalProperties: true is load-bearing. OpenClaw sends this object
+        // with `properties: {}` filled in, and llama.cpp (Lemonade, the Hub pool)
+        // reads an empty `properties` with no additionalProperties as "no fields
+        // allowed": it constrained every call to `params: {}`, so media_findPhotos
+        // and the rest ran with none of their arguments.
         params: {
           type: "object",
+          additionalProperties: true,
           description: "The intent's parameters, as listed by ci_list_intents.",
         },
       },
