@@ -236,7 +236,7 @@ function hasCiServerCredentials(env) {
  * Every intent Memory serves except memory_recall and memory_remember, which overlap the
  * plugin's memory_search / memory_store. A short list costs more than it saves: measured
  * 2026-11-12 on the 27B at a 64k window (7 tasks x 2 runs), these 30 finished every task
- * in 14.9 min and 37 model calls, where the earlier ten took 29.1 min and 124 calls and
+ * in 14.9 min and 37 model calls (knowledge_get, added 2026-11-13, makes 31), where the earlier ten took 29.1 min and 124 calls and
  * failed two. Without a tool for a request (the import inbox, the forecast) the model
  * hunts for a workaround, and without planning_scheduleTask it set a date and told the
  * user the task was on the calendar. The 20 extra schemas add ~3.6k tokens to a request
@@ -249,6 +249,10 @@ const CI_MEMORY_MCP_SERVER = "ci-memory";
 const CI_MEMORY_MCP_TOOLS = [
   // Search and recall
   "knowledge_search",
+  // Reads one search hit whole, a 6k-character window at a time. A search hit cuts long text;
+  // without this, "show me the full email" sent the model hunting for an API key and the REST
+  // route through 20 shell calls until the window overflowed (2026-11-13). Memory 2026.11.x+.
+  "knowledge_get",
   "knowledge_preferences",
   "memory_forget",
   // People, places, calendar, media

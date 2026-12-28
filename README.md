@@ -285,7 +285,8 @@ schema (`ci-memory__media_findPhotos`, `ci-memory__knowledge_search`, ...), so t
 model sees every field, type and enum without calling `ci_list_intents` first.
 
 - **Which tools.** A `toolFilter.include` (`CI_MEMORY_MCP_TOOLS` in
-  `config-reconcile.cjs`) exposes 30 of Memory's 32 intents: search, people, places,
+  `config-reconcile.cjs`) exposes 31 of Memory's 33 intents: search, reading one
+  search hit whole (`knowledge_get`, for the full body of an email), people, places,
   calendar, media, planning (including scheduling), forecasts, briefs, insights,
   suggestions and imports. `memory_recall` and `memory_remember` are left out because
   the plugin's `memory_search` and `memory_store` cover them. The full set is faster
