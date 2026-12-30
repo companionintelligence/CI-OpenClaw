@@ -1,0 +1,18 @@
+#!/bin/bash
+# The shell the agent's commands run in. The gateway is started with SHELL pointing here (see
+# agent-shell.cjs). It takes the keys out of the environment that only the gateway needs, then
+# hands over to the real bash with the same arguments. It has to be called "bash": OpenClaw picks
+# its shell features by that name.
+#
+# CI_AGENT_SHELL_HIDE holds one NAME=value line per key. A variable goes only while it still has
+# the gateway's own value, so a key given to a single command, or by a skill's own settings, stays.
+set -f
+IFS=$'\n'
+for __line in ${CI_AGENT_SHELL_HIDE-}; do
+  __name=${__line%%=*}
+  if [ "${!__name-}" = "${__line#*=}" ]; then unset -v "$__name"; fi
+done
+unset -v CI_AGENT_SHELL_HIDE
+# A program that starts $SHELL again should get bash itself.
+if [ "${SHELL-}" = "$0" ]; then export SHELL=/bin/bash; fi
+exec /bin/bash "$@"

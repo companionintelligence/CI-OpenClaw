@@ -46,8 +46,16 @@ async function startServer({ config, gatewayPort = 1 }) {
   fs.mkdirSync(data);
   fs.mkdirSync(bin);
   if (config) fs.writeFileSync(path.join(data, "openclaw.json"), JSON.stringify(config));
-  // `openclaw doctor` returns at once; `openclaw gateway` stays up like the real one.
-  fs.writeFileSync(path.join(bin, "openclaw"), '#!/bin/sh\n[ "$1" = gateway ] && exec sleep 600\nexit 0\n', { mode: 0o755 });
+  // `openclaw doctor` returns at once; `openclaw gateway` stays up like the real one. It notes
+  // what a command of the agent would see.
+  const fake = `#!/bin/sh
+[ "$1" = gateway ] || exit 0
+env > "$HOME/gateway.env"
+"$SHELL" -c env > "$HOME/command.tmp" && mv "$HOME/command.tmp" "$HOME/command.env"
+exec sleep 600
+`;
+  fs.writeFileSync(path.join(bin, "openclaw"), fake, { mode: 0o755 });
+  const configured = Boolean(config);
   const port = await freePort();
   const child = spawn(process.execPath, ["-r", path.join(REPO, "tests/helpers/server-preload.cjs"), path.join(REPO, "server.cjs")], {
     // Only what is listed: the environment of whoever runs the tests must not decide the result.
@@ -59,6 +67,7 @@ async function startServer({ config, gatewayPort = 1 }) {
       TEST_GATEWAY_PORT: String(gatewayPort),
       APP_SEED: SEED,
       OLLAMA_HOST: OLLAMA_DOWN,
+      OPENAI_API_KEY: configured ? "test-provider-key" : "",
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -74,6 +83,7 @@ async function startServer({ config, gatewayPort = 1 }) {
   });
   return {
     port,
+    home,
     stop: async () => {
       const gone = new Promise((resolve) => child.once("exit", resolve));
       child.kill("SIGTERM");
@@ -163,6 +173,18 @@ describe("server.cjs in front of the gateway", () => {
       assert.deepEqual([answer.status, answer.auth], [421, "nothing"]);
       assert.ok(!answer.raw.includes(TOKEN));
     }
+  });
+
+  test("the gateway has its keys, the agent's commands do not, and neither has the setup secret", async () => {
+    await send(server.port, { headers: PAGE_LOAD }); // The first request starts the gateway.
+    const commandEnv = path.join(server.home, "command.env");
+    for (let i = 0; i < 100 && !fs.existsSync(commandEnv); i++) await new Promise((resolve) => setTimeout(resolve, 100));
+    const command = fs.readFileSync(commandEnv, "utf8");
+    const gatewayEnv = fs.readFileSync(path.join(server.home, "gateway.env"), "utf8");
+    assert.match(gatewayEnv, /^OPENAI_API_KEY=test-provider-key$/m);
+    assert.match(command, /^HOME=/m);
+    assert.ok(!command.includes("test-provider-key"));
+    assert.ok(!gatewayEnv.includes(SEED) && !command.includes(SEED));
   });
 
   test("the healthcheck still answers", async () => {

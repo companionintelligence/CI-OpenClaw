@@ -521,6 +521,14 @@ IP addresses, `localhost` names and names with no dot always work, and so do the
 
 This does not stop a program on the same computer that pretends to be a browser. Do not publish the port to a network you do not trust.
 
+### Which keys the agent's commands can see
+
+Commands the agent runs start without the app's keys in their environment: the Hub, Memory and gateway keys, the cloud keys from the Hub, and model provider keys such as `OPENAI_API_KEY`. The agent does not need them there. Models, Memory and the Hub's tools work through the gateway, which keeps them. OpenClaw has no setting for this, so the gateway runs commands through `agent-shell/bash`, which drops the keys and starts the normal shell (`agent-shell.cjs` has the list).
+
+Other variables you add, such as `GITHUB_TOKEN` or `NOTION_API_KEY`, stay visible. If a skill's script needs a hidden key, name it in `CI_AGENT_SHELL_KEEP`, for example `CI_AGENT_SHELL_KEEP=OPENAI_API_KEY`. OpenClaw may list such a skill as ready without this, because the gateway still has the key.
+
+This keeps keys out of logs, crash reports and install scripts. It does not hide them from a command that looks for them: commands run as the same user as the gateway and can read `openclaw.json` and `.env` in the data directory. Scheduled jobs of the "command" kind are started by the gateway itself and still see the keys.
+
 ## License
 
 [PolyForm Noncommercial License 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0) — see [LICENSE](LICENSE) and the [License FAQ](docs/License-FAQ.md) for what that means in practice.

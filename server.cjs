@@ -24,6 +24,7 @@ const {
 } = require("./config-reconcile.cjs");
 const { buildGatewayHeaders, gatewayRequestPath, gatewayRootRedirect } = require("./proxy-headers.cjs");
 const { readAppNames, isAllowedHost, isPageLoad, requestSource } = require("./request-origin.cjs");
+const { withAgentShell } = require("./agent-shell.cjs");
 const { createGatewayHealthTracker, handleGatewayHealthRequest } = require("./gateway-health.cjs");
 const {
   createHubHandoutRetry,
@@ -257,7 +258,8 @@ function startOpenclaw({ repair = true } = {}) {
       ["gateway", "--port", OPENCLAW_PORT.toString()],
       {
         stdio: "inherit",
-        env: cfg.buildChildEnv(),
+        // The agent's commands start from this environment, minus the keys (agent-shell.cjs).
+        env: withAgentShell(cfg.buildChildEnv()),
       },
     );
     openclawProcess = child;
