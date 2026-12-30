@@ -506,6 +506,21 @@ flowchart LR
 
 Keep the gateway on a private network or behind an authenticated reverse proxy. The existing warning about running outside the CI Marketplace deployment applies: a container alone does not make an exposed agent gateway safe.
 
+### Who can use the open port
+
+The setup server signs in the page it serves, with the gateway token. The port has no login of its own, so it checks where each request comes from (`request-origin.cjs`):
+
+| Request | What happens |
+|---|---|
+| Opening the app in a browser, and the app's own page | Signed in |
+| A page of another site or another app | `403` |
+| A host name the app does not know | `421` |
+| A program (`curl`, another container) | Passed on without the token. OpenClaw wants the gateway token as `Authorization: Bearer …`, or the wake secret for `/hooks/…` |
+
+IP addresses, `localhost` names and names with no dot always work, and so do the names the Hub gives the app. If you run the container without the Hub and open it under another name, put that name in `CI_OPENCLAW_ALLOWED_HOSTS`.
+
+This does not stop a program on the same computer that pretends to be a browser. Do not publish the port to a network you do not trust.
+
 ## License
 
 [PolyForm Noncommercial License 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0) — see [LICENSE](LICENSE) and the [License FAQ](docs/License-FAQ.md) for what that means in practice.

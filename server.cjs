@@ -23,6 +23,7 @@ const {
   hasCiServerCredentials,
 } = require("./config-reconcile.cjs");
 const { buildGatewayHeaders, gatewayRequestPath, gatewayRootRedirect } = require("./proxy-headers.cjs");
+const { readAppNames, isAllowedHost, isPageLoad, requestSource } = require("./request-origin.cjs");
 const { createGatewayHealthTracker, handleGatewayHealthRequest } = require("./gateway-health.cjs");
 const {
   createHubHandoutRetry,
@@ -74,6 +75,51 @@ function tokensMatch(provided, expected) {
   const a = Buffer.from(String(provided ?? ""));
   const b = Buffer.from(expected);
   return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+// The names this app is opened under, for request-origin.cjs. They only change when the Hub
+// recreates the container, so they are read once.
+const appNames = readAppNames(process.env);
+if (appNames.invalid.length > 0) {
+  console.warn(`Ignoring allowed host names that are not host names: ${appNames.invalid.join(", ")}`);
+}
+const refusedHosts = new Set();
+
+/**
+ * Turns away what must reach neither the setup page nor the gateway: a Host this app does not
+ * answer to, and a request from another site's page (request-origin.cjs says why).
+ *
+ * @returns {{status: number, reason: string, message: string} | null} null when the request may go on
+ */
+function refusalFor(req) {
+  if (!isAllowedHost(req.headers.host, appNames)) {
+    // One log line per name, and not without end: the names come from outside.
+    const host = String(req.headers.host || "").slice(0, 253);
+    if (!refusedHosts.has(host) && refusedHosts.size < 50) {
+      refusedHosts.add(host);
+      console.warn(`Refused a request for the host name ${JSON.stringify(host)}. If this app is meant to be opened under it, add it to CI_OPENCLAW_ALLOWED_HOSTS.`);
+    }
+    return {
+      status: 421,
+      reason: "Misdirected Request",
+      message: "OpenClaw does not answer to this host name. Open it from the Hub, or add the name to CI_OPENCLAW_ALLOWED_HOSTS.",
+    };
+  }
+  if (requestSource(req, appNames) === "other-site") {
+    return { status: 403, reason: "Forbidden", message: "OpenClaw does not take requests from other sites." };
+  }
+  return null;
+}
+
+/** The gateway token for the wrapper's own page, null for anything else. */
+function gatewayTokenFor(req) {
+  return requestSource(req, appNames) === "page" ? cfg.getGatewayToken() : null;
+}
+
+/** The setup page. Its secret opens a terminal in this container, so only a browser opening the page gets it. */
+function serveSetupPage(req, res) {
+  res.writeHead(200, { "Content-Type": "text/html" });
+  res.end(SETUP_HTML.replace("__SETUP_TOKEN__", isPageLoad(req) ? SETUP_TOKEN : ""));
 }
 
 let openclawProcess = null;
@@ -382,7 +428,8 @@ p{margin:0;color:#A89F99;font-size:15px;line-height:1.6}
 </html>`;
 
 function proxyToOpenclaw(req, res) {
-  const token = cfg.getGatewayToken();
+  // Null for a program: no redirect, and its own Authorization goes on to the gateway as it came.
+  const token = gatewayTokenFor(req);
 
   // Redirect root to /?ci_auth=<tag>#token=… so the Control UI can authenticate,
   // carrying Memory's "Chat in OpenClaw" prompt along as `draft` and nothing else.
@@ -400,10 +447,10 @@ function proxyToOpenclaw(req, res) {
     return;
   }
 
-  // Rewrite headers so the gateway sees the request as local, and attach the gateway token
-  // everywhere EXCEPT OpenClaw's hook routes — which carry their own auth, and which a
-  // gateway token would silently shadow. The rules, and why, live in proxy-headers.cjs,
-  // where they can be tested; this file cannot be required from a test.
+  // Rewrite headers so the gateway sees the request as local, and attach the token everywhere
+  // EXCEPT OpenClaw's hook routes — which carry their own auth, and which a gateway token would
+  // silently shadow. The rules, and why, live in proxy-headers.cjs, where they can be tested;
+  // this file cannot be required from a test.
   const gatewayHost = `127.0.0.1:${OPENCLAW_PORT}`;
   const headers = buildGatewayHeaders({
     reqHeaders: req.headers,
@@ -441,7 +488,7 @@ function proxyToOpenclaw(req, res) {
 
 // Handle WebSocket upgrade requests
 function handleUpgrade(req, socket, head) {
-  const token = cfg.getGatewayToken();
+  const token = gatewayTokenFor(req);
 
   // Connect to OpenClaw gateway
   const proxySocket = net.connect(OPENCLAW_PORT, "127.0.0.1", () => {
@@ -654,9 +701,7 @@ async function maybeServeMemoryGate(req, res) {
   // text/html on older browsers), so returning the interstitial HTML for them
   // would break the app.
   if (pathname.startsWith("/__ci_memory")) return false;
-  const secFetchDest = String(req.headers["sec-fetch-dest"] || "");
-  const isNavigation = secFetchDest ? secFetchDest === "document" : String(req.headers.accept || "").includes("text/html");
-  if (!isNavigation) return false;
+  if (!isPageLoad(req)) return false;
 
   // Resolve creds exactly as the spawned gateway does: .env is the base, and only
   // NON-EMPTY Hub-authoritative container vars override it. A plain
@@ -787,6 +832,13 @@ async function handleMemoryAction(req, res) {
 const TELEMETRY_CONFIG_PATH = "/__ci_telemetry/config";
 
 const server = http.createServer(async (req, res) => {
+  const refusal = refusalFor(req);
+  if (refusal) {
+    res.writeHead(refusal.status, { "Content-Type": "text/plain", "Cache-Control": "no-store" });
+    res.end(refusal.message);
+    return;
+  }
+
   if ((req.url || "").split("?")[0] === TELEMETRY_CONFIG_PATH) {
     if (req.method !== "GET" && req.method !== "HEAD") {
       res.writeHead(405, { Allow: "GET, HEAD", "Content-Type": "text/plain" });
@@ -841,8 +893,7 @@ const server = http.createServer(async (req, res) => {
       res.end();
       return;
     }
-    res.writeHead(200, { "Content-Type": "text/html" });
-    res.end(SETUP_HTML.replace("__SETUP_TOKEN__", SETUP_TOKEN));
+    serveSetupPage(req, res);
     return;
   }
 
@@ -855,8 +906,7 @@ const server = http.createServer(async (req, res) => {
       res.end();
       return;
     }
-    res.writeHead(200, { "Content-Type": "text/html" });
-    res.end(SETUP_HTML.replace("__SETUP_TOKEN__", SETUP_TOKEN));
+    serveSetupPage(req, res);
     return;
   }
 
@@ -999,6 +1049,12 @@ wss.on("connection", (ws) => {
 // Handle WebSocket upgrades
 server.on("upgrade", (req, socket, head) => {
   try {
+    // Browsers put no same-origin limit on WebSockets, so the server has to.
+    const refusal = refusalFor(req);
+    if (refusal) {
+      socket.end(`HTTP/1.1 ${refusal.status} ${refusal.reason}\r\nConnection: close\r\n\r\n`);
+      return;
+    }
     const url = new URL(req.url, `http://${req.headers.host}`);
 
     // Route /api/terminal to the PTY WebSocket server
