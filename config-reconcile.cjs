@@ -100,6 +100,25 @@ const HUB_CLOUD_PROVIDER_SPECS = [
   },
 ];
 
+/** Where OpenClaw looks for a model provider's key. Any one of them means setup is done. */
+const PROVIDER_KEY_ENV_KEYS = [
+  "ANTHROPIC_API_KEY",
+  "OPENAI_API_KEY",
+  "GEMINI_API_KEY",
+  "MOONSHOT_API_KEY",
+  "MINIMAX_API_KEY",
+  "DASHSCOPE_API_KEY",
+  "ZAI_API_KEY",
+  "VENICE_API_KEY",
+  "XAI_API_KEY",
+  "GROQ_API_KEY",
+  "CEREBRAS_API_KEY",
+  "MISTRAL_API_KEY",
+  "COPILOT_GITHUB_TOKEN",
+  "OLLAMA_API_KEY",
+  "OPENROUTER_API_KEY",
+];
+
 /** Sidecar in the data dir recording the last Hub handout applied (see readHandoutRecord). */
 const HANDOUT_RECORD_FILENAME = "ci-hub-handout.json";
 /**
@@ -765,8 +784,10 @@ function createConfigReconciler({
   // inference keys the Hub delivers only over HTTP — but Hub-authoritative keys
   // are taken from the live container env so a stale persisted copy can't shadow
   // them.
+  // APP_SEED opens the setup terminal (server.cjs). OpenClaw has no use for it.
   function buildChildEnv() {
-    return applyMemoryMcpEnv(applyHubAuthoritativeEnv({ ...containerEnv, ...readEnv() }));
+    const { APP_SEED: _seed, ...env } = { ...containerEnv, ...readEnv() };
+    return applyMemoryMcpEnv(applyHubAuthoritativeEnv(env));
   }
 
   /**
@@ -2139,38 +2160,7 @@ function createConfigReconciler({
     }
 
     const env = readEnv();
-    return !!(
-      env.ANTHROPIC_API_KEY ||
-      env.OPENAI_API_KEY ||
-      env.GEMINI_API_KEY ||
-      env.MOONSHOT_API_KEY ||
-      env.MINIMAX_API_KEY ||
-      env.DASHSCOPE_API_KEY ||
-      env.ZAI_API_KEY ||
-      env.VENICE_API_KEY ||
-      env.XAI_API_KEY ||
-      env.GROQ_API_KEY ||
-      env.CEREBRAS_API_KEY ||
-      env.MISTRAL_API_KEY ||
-      env.COPILOT_GITHUB_TOKEN ||
-      env.OLLAMA_API_KEY ||
-      env.OPENROUTER_API_KEY ||
-      containerEnv.ANTHROPIC_API_KEY ||
-      containerEnv.OPENAI_API_KEY ||
-      containerEnv.GEMINI_API_KEY ||
-      containerEnv.MOONSHOT_API_KEY ||
-      containerEnv.MINIMAX_API_KEY ||
-      containerEnv.DASHSCOPE_API_KEY ||
-      containerEnv.ZAI_API_KEY ||
-      containerEnv.VENICE_API_KEY ||
-      containerEnv.XAI_API_KEY ||
-      containerEnv.GROQ_API_KEY ||
-      containerEnv.CEREBRAS_API_KEY ||
-      containerEnv.MISTRAL_API_KEY ||
-      containerEnv.COPILOT_GITHUB_TOKEN ||
-      containerEnv.OLLAMA_API_KEY ||
-      containerEnv.OPENROUTER_API_KEY
-    );
+    return PROVIDER_KEY_ENV_KEYS.some((key) => env[key] || containerEnv[key]);
   }
 
   // OpenClaw silently quarantines an openclaw.json it considers invalid as
@@ -2860,6 +2850,7 @@ function createConfigReconciler({
 }
 
 module.exports = {
+  PROVIDER_KEY_ENV_KEYS,
   createConfigReconciler,
   DEFAULT_PLUGIN_PATHS,
   DEFAULT_GATEWAY_PORT,

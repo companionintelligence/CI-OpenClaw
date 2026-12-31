@@ -93,13 +93,15 @@ function stripProxyAttributionHeaders(headers) {
  * 1. Make the request look local. The gateway checks Origin/Host to block cross-origin
  *    requests (anti-CSRF) and, since 2026.9.1, rejects any connection that still carries
  *    proxy-shaped headers (see isProxyAttributionHeader) from a source outside
- *    gateway.trustedProxies. Both checks are redundant here — this proxy is the only
- *    thing that should reach the gateway (reconcile pins gateway.bind to loopback), and
- *    the whole app already sits behind the CI app proxy. We do not set trustedProxies
- *    and rebuild X-Forwarded-For: a loopback client IP still fails attribution, which
- *    is exactly the LAN / localhost "Open" path.
+ *    gateway.trustedProxies. This proxy is the only thing that should reach the gateway
+ *    (reconcile pins gateway.bind to loopback). It makes the first check itself, on the
+ *    headers as they came (request-origin.cjs), and the second has nothing to add. We do not
+ *    set trustedProxies and rebuild X-Forwarded-For: a loopback client IP still fails
+ *    attribution, which is exactly the LAN / localhost "Open" path.
  *
- * 2. Attach the gateway token — EXCEPT on the hook routes.
+ * 2. Attach the gateway token — EXCEPT on the hook routes. server.cjs passes a token only for
+ *    the wrapper's own page (request-origin.cjs). Without one the caller's Authorization goes
+ *    through untouched.
  *
  * That exception is load-bearing, and its absence is what made the Hub's wake unreachable
  * (CI-Hub#897). OpenClaw's hook auth reads the token like this:

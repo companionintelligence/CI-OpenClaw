@@ -101,6 +101,9 @@ COPY --chown=node:node server.cjs /app/setup-server.cjs
 # the container dies at boot with MODULE_NOT_FOUND — while working fine in local dev.
 COPY --chown=node:node config-reconcile.cjs /app/config-reconcile.cjs
 COPY --chown=node:node proxy-headers.cjs /app/proxy-headers.cjs
+COPY --chown=node:node request-origin.cjs /app/request-origin.cjs
+COPY --chown=node:node agent-shell.cjs /app/agent-shell.cjs
+COPY --chown=node:node agent-shell/bash /app/agent-shell/bash
 COPY --chown=node:node memory-gate.cjs /app/memory-gate.cjs
 COPY --chown=node:node gateway-health.cjs /app/gateway-health.cjs
 COPY --chown=node:node hub-handout-retry.cjs /app/hub-handout-retry.cjs
@@ -138,7 +141,7 @@ RUN sudo mkdir -p /app/openclaw-context/plugins/duckduckgo \
        -C /app/openclaw-context/plugins/duckduckgo --strip-components=1 \
   && sudo chown -R node:node /app/openclaw-context/plugins/duckduckgo \
   && rm -f /tmp/openclaw-duckduckgo-plugin-2026.12.6.tgz
-RUN sudo chmod +x /app/bootstrap-from-hub.sh /app/bootstrap-ci-memory.sh /app/bootstrap-ci-hub-mcp.sh /app/entrypoint.sh /app/healthcheck.sh /app/seed-linuxbrew.sh
+RUN sudo chmod +x /app/bootstrap-from-hub.sh /app/bootstrap-ci-memory.sh /app/bootstrap-ci-hub-mcp.sh /app/entrypoint.sh /app/healthcheck.sh /app/seed-linuxbrew.sh /app/agent-shell/bash
 
 # Move home to skeleton
 RUN sudo mv /data /home-skeleton
