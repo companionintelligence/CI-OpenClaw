@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   fetchIntentManifest,
   describeCatalogForPrompt,
@@ -789,6 +790,7 @@ function createClient(api, cfg) {
         content,
         ...(options.source ? { source: options.source } : {}),
         ...(options.title ? { title: options.title } : {}),
+        ...(options.supersedesId ? { supersedesId: options.supersedesId } : {}),
         ...(options.sessionId ? { sessionId: options.sessionId } : {}),
       };
       // No 404 fallback: `/api/memory/note` was renamed to `/write` in CI-Server
@@ -848,7 +850,15 @@ function buildPromptSection({ availableTools }) {
 
 function createMemoryManager(api, cfg, agentId) {
   const client = createClient(api, cfg);
-  let lastRecall = "";
+  // Retain only the query needed to refresh a reference, never the recalled
+  // text. Each search has distinct paths so an old link cannot read a later
+  // search, even if the requests finish out of order.
+  let latest;
+  const stillCurrent = (request) => {
+    const current = resolveConfig(api, cfg);
+    return latest === request && featureEnabled("CI_MEMORY_RECALL_ENABLED") &&
+      current.url === client.config.url && current.token === client.config.token;
+  };
 
   return {
     async search(query, opts = {}) {
@@ -856,13 +866,25 @@ function createMemoryManager(api, cfg, agentId) {
         1,
         Math.min(20, opts.maxResults || client.config.maxResults),
       );
-      lastRecall = await client.recall(query, maxResults);
-      return buildSearchResults(lastRecall, query, maxResults);
+      const request = { query, maxResults, paths: new Set() };
+      latest = request;
+      if (!stillCurrent(request)) return [];
+      const block = await client.recall(query, maxResults);
+      if (!stillCurrent(request)) return [];
+      const id = randomUUID();
+      return buildSearchResults(block, query, maxResults).map((result) => {
+        const path = `${result.path}-${id}`;
+        request.paths.add(path);
+        return { ...result, path };
+      });
     },
     async readFile(params) {
       const path = normalizeString(params.relPath);
       if (path.startsWith(RECALL_PATH)) {
-        return linesToReadResult(path, lastRecall, params.from, params.lines);
+        const request = latest;
+        if (!request?.paths.has(path) || !stillCurrent(request)) return linesToReadResult(path, "");
+        const block = await client.recall(request.query, request.maxResults);
+        return linesToReadResult(path, stillCurrent(request) ? block : "", params.from, params.lines);
       }
       if (path === PROFILE_PATH || path === "profile" || path === "context") {
         const profile = await client.context();
@@ -1314,6 +1336,10 @@ function createMemoryStoreTool(api) {
         content: { type: "string" },
         title: { type: "string" },
         source: { type: "string" },
+        supersedesId: {
+          type: "string",
+          description: "Only for an explicit correction. Use the exact UUID from the prior [agent-memory UUID …] citation or saved note.",
+        },
       },
       required: ["content"],
       additionalProperties: false,
@@ -1325,6 +1351,7 @@ function createMemoryStoreTool(api) {
       const body = await client.note(content, {
         title: normalizeString(params?.title),
         source: normalizeString(params?.source) || "openclaw",
+        supersedesId: normalizeString(params?.supersedesId),
         sessionId: normalizeString(ctx?.sessionId || ctx?.sessionKey),
       });
       return jsonResult({ ok: true, response: body });
@@ -1506,13 +1533,16 @@ export default {
       handler: async (ctx) => {
         const client = createClient(api, ctx?.config);
         const where = client.config.url || "(no URL set)";
+        const repair = process.env.CI_APP_URN?.trim()
+          ? "\n\n[Reconnect Companion Memory](/__ci_memory/reconnect)"
+          : "";
         try {
           await client.health();
         } catch (error) {
           return {
             text: `Companion Intelligence memory is not available at ${where}: ${String(
               error?.message || error,
-            )}`,
+            )}${repair}`,
           };
         }
         if (!featureEnabled("CI_MEMORY_CONTEXT_ENABLED")) {
@@ -1526,7 +1556,7 @@ export default {
           return {
             text: `Companion Intelligence memory answers at ${where}, but an authenticated request failed: ${String(
               error?.message || error,
-            )}`,
+            )}${repair}`,
           };
         }
         return { text: `Companion Intelligence memory is connected at ${where}.` };

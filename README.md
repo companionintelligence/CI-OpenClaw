@@ -307,6 +307,12 @@ model sees every field, type and enum without calling `ci_list_intents` first.
   `ci_list_intents` / `ci_run_intent` back. A stock OpenClaw install, which has no
   reconciler, also keeps using `ci_run_intent`.
 
+### Corrections and reconnecting
+
+For an explicit correction, use the note ID from a saved response or the UUID in the prior `[agent-memory UUID …]` citation as `memory_store`'s optional `supersedesId`. Omit it for a separate fact. After a search, reopening its result rechecks Memory. Ask again if a newer search has replaced that reference.
+
+When the Hub-managed web client reports a connection failure, run `/ci-memory` and follow **Reconnect Companion Memory**. The link opens the normal Hub consent flow. A manually configured or shared connection needs review in the Hub before it can change.
+
 ### CI-Server endpoints used
 
 The plugin calls:
@@ -532,3 +538,5 @@ This keeps keys out of logs, crash reports and install scripts. It does not hide
 ## License
 
 [PolyForm Noncommercial License 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0) — see [LICENSE](LICENSE) and the [License FAQ](docs/License-FAQ.md) for what that means in practice.
+
+The [memory tool tests](openclaw-context/plugins/companionintelligence/plugin.test.js) cover explicit corrections and rechecking references. The [browser request test](tests/server-requests.test.mjs) covers reconnecting through the Hub. The `hub-handout-retry` check covers the retry interval.

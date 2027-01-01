@@ -101,9 +101,18 @@ fetch_once() {
   # line with no reason phrase ends in the code and a CR, which is stripped.
   rc=0
   body="$(curl --silent --show-error --fail --connect-timeout 5 --max-time "${max_time}" --retry 1 --retry-delay 2 -D "${headers_tmp}" "${url}")" || rc=$?
+  # Some curl builds with --retry report exit 0 on the final HTTP error.
+  # Check the final header too so a refusal never looks like an empty success.
+  HUB_STATUS="$(awk '/^HTTP\// { code = $2; sub(/\r$/, "", code) } END { print code }' "${headers_tmp}")"
+  if [ "${rc}" -eq 0 ]; then
+    case "${HUB_STATUS}" in
+      4??|5??) rc=22 ;;
+      2??) ;;
+      *) rc=1 ;; # No HTTP answer, even if curl exited zero.
+    esac
+  fi
   if [ "${rc}" -ne 0 ]; then
     if [ "${rc}" -eq 22 ]; then
-      HUB_STATUS="$(awk '/^HTTP\// { code = $2; sub(/\r$/, "", code) } END { print code }' "${headers_tmp}")"
       case "${HUB_STATUS}" in
         5??|408|429) rc=75 ;;
       esac

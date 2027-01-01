@@ -1577,3 +1577,74 @@ test("a mid-work checkpoint with no stated status does not finish the job", asyn
     clearFlags();
   }
 });
+
+test("memory_store can correct an explicit source without inventing a link for other writes", async () => {
+  const origFetch = global.fetch;
+  try {
+    const api = register();
+    const writes = [];
+    global.fetch = async (_url, opts) => {
+      writes.push(JSON.parse(opts.body));
+      return { ok: true, status: 201, text: async () => "{}" };
+    };
+    const tool = api._toolFactories.memory_store({});
+    const supersedesId = "a1a03984-cc0f-4584-9816-f9a68859a154";
+    assert.ok(tool.parameters.properties.supersedesId);
+    await tool.execute("id", { content: "Friday", supersedesId });
+    await tool.execute("id", { content: "Separate note" });
+    assert.equal(writes[0].supersedesId, supersedesId);
+    assert.ok(!("supersedesId" in writes[1]));
+  } finally {
+    global.fetch = origFetch;
+    clearFlags();
+  }
+});
+
+test("a recall reference is rechecked, and cannot replay after withdrawal or a changed connection", async () => {
+  const origFetch = global.fetch;
+  try {
+    const api = makeApi();
+    let runtime;
+    api.registerMemoryCapability = (capability) => { runtime = capability.runtime; };
+    plugin.register(api);
+    const { manager } = await runtime.getMemorySearchManager({ agentId: "main" });
+    const requests = [];
+    let block = "Thursday";
+    global.fetch = async (_url, opts) => {
+      requests.push(JSON.parse(opts.body));
+      return { ok: true, status: 201, text: async () => JSON.stringify({ block }) };
+    };
+    const [{ path: relPath }] = await manager.search("rehearsal");
+    block = "Friday";
+    assert.equal((await manager.readFile({ relPath })).text, "Friday");
+    block = "";
+    assert.equal((await manager.readFile({ relPath })).text, "");
+    assert.equal(requests.length, 3);
+    assert.ok(requests.every((request) => request.query === "rehearsal"));
+    block = "Private";
+    const [current] = await manager.search("another question");
+    assert.equal((await manager.readFile({ relPath })).text, "");
+    api.pluginConfig.token = "changed";
+    assert.equal((await manager.readFile({ relPath: current.path })).text, "");
+    assert.equal(requests.length, 4, "never send an old question under different credentials");
+  } finally {
+    global.fetch = origFetch;
+    clearFlags();
+  }
+});
+
+test("a disconnected Hub client has a local repair link in /ci-memory", async () => {
+  const origFetch = global.fetch;
+  const original = process.env.CI_APP_URN;
+  try {
+    const api = register({ CI_APP_URN: "ci-openclaw:store" });
+    global.fetch = async () => { throw new Error("offline"); };
+    const { text } = await api._commandHandlers["ci-memory"]({});
+    assert.match(text, /\[Reconnect Companion Memory\]\(\/__ci_memory\/reconnect\)/);
+  } finally {
+    if (original === undefined) delete process.env.CI_APP_URN;
+    else process.env.CI_APP_URN = original;
+    global.fetch = origFetch;
+    clearFlags();
+  }
+});

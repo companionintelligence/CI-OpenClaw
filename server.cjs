@@ -252,6 +252,9 @@ function startOpenclaw({ repair = true } = {}) {
   gatewayStartedAt = performance.now();
   const spawnGateway = () => {
     openclawStarting = false;
+    // Reconnecting restarts the app. SIGTERM can arrive while doctor or
+    // reconciliation is still running, before there is a child to stop.
+    if (shuttingDown) return;
     console.log("Starting OpenClaw gateway...");
     const child = spawn(
       "openclaw",
@@ -766,6 +769,16 @@ async function maybeServeMemoryGate(req, res) {
 /** Handle the interstitial's local defer/skip actions. Returns true if handled. */
 async function handleMemoryAction(req, res) {
   const pathname = (req.url || "/").split("?")[0];
+  if (pathname === "/__ci_memory/reconnect" && req.method === "GET") {
+    const env = cfg.buildChildEnv();
+    await memoryGate.reconnectMemory(res, {
+      hubBase: hubInternalBase(env),
+      appUrn: (env.CI_APP_URN || "").trim(),
+      clientHost: req.headers.host,
+      headers: memoryConnectHeaders(env, req),
+    });
+    return true;
+  }
   if (pathname !== MEMORY_DEFER_PATH && pathname !== MEMORY_SKIP_PATH) return false;
 
   // POST-only + anti-CSWSH token carried in the body (byte-safe compare).
