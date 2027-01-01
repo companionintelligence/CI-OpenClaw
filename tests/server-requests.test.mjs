@@ -39,7 +39,7 @@ function send(port, { method = "GET", target = "/", headers = {} }) {
   });
 }
 
-async function startServer({ config, gatewayPort = 1 }) {
+async function startServer({ config, gatewayPort = 1, hubEnv = {} }) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ci-openclaw-server-"));
   const data = path.join(home, ".openclaw");
   const bin = path.join(home, "bin");
@@ -64,6 +64,7 @@ exec sleep 600
       HOME: home,
       OPENCLAW_DATA_DIR: data,
       SETUP_PORT: String(port),
+      ...hubEnv,
       TEST_GATEWAY_PORT: String(gatewayPort),
       APP_SEED: SEED,
       OLLAMA_HOST: OLLAMA_DOWN,
@@ -217,4 +218,42 @@ describe("server.cjs before setup", () => {
     const headers = { ...UPGRADE, Origin: "https://other.example" };
     assert.equal((await send(server.port, { target: `/api/terminal?token=${SEED}`, headers })).status, 403);
   });
+});
+
+test("the reconnect link reaches Hub consent despite dismissal, with the app key kept on the server", async () => {
+  let request;
+  const launcher = "https://hub.example/api/memory-connect/start?app=ci-openclaw%3Atest";
+  const hub = http.createServer((req, res) => {
+    request = { auth: req.headers.authorization, path: req.url };
+    res.setHeader("Content-Type", "application/json");
+    res.setHeader("Connection", "close");
+    res.end(JSON.stringify({ state: "skipped", connectedByOther: false, connectUrl: launcher }));
+  });
+  const port = await listen(hub);
+  let server;
+  try {
+    server = await startServer({
+      config: {
+        wizard: { lastRunAt: "2026-01-01T00:00:00.000Z" },
+        gateway: { auth: { token: TOKEN } },
+      },
+      hubEnv: {
+        HUB_MCP_API_KEY: "private-hub-key",
+        CI_APP_URN: "ci-openclaw:test",
+        CI_HUB_URL: `http://127.0.0.1:${port}`,
+      },
+    });
+    const response = await send(server.port, {
+      target: "/__ci_memory/reconnect?next=https://untrusted.invalid",
+      headers: { ...PAGE_LOAD, Cookie: "ci_memory_deferred=1" },
+    });
+    assert.equal(response.status, 303, response.raw);
+    assert.ok(response.raw.includes(`Location: ${launcher}`));
+    assert.doesNotMatch(response.raw, /private-hub-key|test-gateway-token|untrusted/);
+    assert.equal(request.auth, "Bearer private-hub-key");
+    assert.match(request.path, /^\/api\/memory-connect\/apps\/ci-openclaw%3Atest\/state\?/);
+  } finally {
+    await server?.stop();
+    hub.close();
+  }
 });

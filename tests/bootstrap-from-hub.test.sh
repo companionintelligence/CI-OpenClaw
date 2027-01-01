@@ -379,6 +379,24 @@ s.serve_forever()
   done
 fi
 
+echo "test: an HTTP error survives a curl retry that returns exit zero"
+data_dir="$(setup_data)"
+cat > "${data_dir}/curl" <<'STUB'
+#!/bin/sh
+while [ "$#" -gt 1 ]; do
+  if [ "$1" = "-D" ]; then
+    printf 'HTTP/1.1 200 Connection established\r\n\r\nHTTP/1.1 503 Unavailable\r\n\r\n' > "$2"
+    exit 0
+  fi
+  shift
+done
+exit 1
+STUB
+chmod +x "${data_dir}/curl"
+PATH="${data_dir}:${PATH}" OPENCLAW_DATA_DIR="${data_dir}" "${SCRIPT}" >/dev/null 2>&1 || true
+assert_file "final 503 remains pending" present "${data_dir}/.hub-handout-pending"
+rm -rf "${data_dir}"
+
 echo "test: a write that fails leaves the pending file so the next try can apply it"
 if [[ "$(id -u)" != "0" ]]; then
   data_dir="$(setup_data)"
